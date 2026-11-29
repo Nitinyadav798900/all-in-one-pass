@@ -16,6 +16,7 @@ const SITE_FILES = [
   'mcloud.js',
   'fastdl.js',
   'mobilejsr.js',
+  'filepress.js',
 ];
 
 class SiteRegistry {
