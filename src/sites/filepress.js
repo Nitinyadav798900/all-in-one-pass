@@ -27,6 +27,7 @@ class FileBee extends BaseSite {
     this.domains = [
       'filebee.live',
       'filebee.top',
+      'filebee.live',
       'filebee.xyz',
       'filepress.lat',
       'filepress.live',
