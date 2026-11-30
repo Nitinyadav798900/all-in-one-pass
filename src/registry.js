@@ -18,7 +18,6 @@ const SITE_FILES = [
   'mobilejsr.js',
   'filepress.js',
   'fastilinks.js',
-  'sendnow.js',
 ];
 
 class SiteRegistry {
