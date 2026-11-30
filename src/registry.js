@@ -17,6 +17,7 @@ const SITE_FILES = [
   'fastdl.js',
   'mobilejsr.js',
   'filepress.js',
+  'fastilinks.js',
 ];
 
 class SiteRegistry {
