@@ -9,7 +9,7 @@ class GDFlix extends BaseSite {
     super();
     this.name    = 'GDFlix';
     this.id      = 'gdflix';
-    this.version = '5.0.0';
+    this.version = '5.1.0';
     this.domains = [
       'gdflix.io',
       'new1.gdflix.io',  'new2.gdflix.io',  'new3.gdflix.io',
@@ -80,7 +80,7 @@ class GDFlix extends BaseSite {
 
     const meta = _parseMeta(html, id);
 
-    // ── FIX 1: staticKey — multiple patterns ─────────────────────────
+    // ── staticKey — multiple patterns ────────────────────────────────
     const staticKey =
       html.match(/formData\.append\(["']key["'],\s*["']([a-f0-9]{40})["']\)/)?.[1]  ||
       html.match(/var\s+key\s*=\s*["']([a-f0-9]{40})["']/)?.[1]                      ||
@@ -90,7 +90,7 @@ class GDFlix extends BaseSite {
       html.match(/append\("key",\s*"([a-f0-9]{40})"\)/)?.[1]                          ||
       '0ae13449dc27736320b4b05d1d9adb1d8d8d3694';
 
-    // ── FIX 2: action_token — page se extract ────────────────────────
+    // ── action_token — page se extract ───────────────────────────────
     const actionToken =
       html.match(/name=["']action_token["']\s+value=["']([^"']+)["']/)?.[1]         ||
       html.match(/["']action_token["']\s*:\s*["']([^"']{10,})["']/)?.[1]             ||
@@ -101,14 +101,14 @@ class GDFlix extends BaseSite {
 
     console.log(`[gdflix] host=${host} id=${id} key=${staticKey} token=${actionToken ? actionToken.slice(0,8)+'...' : 'EMPTY'}`);
 
-    // ── Step 3: Visible links — host pass karo ───────────────────────
+    // ── Step 3: Visible links ────────────────────────────────────────
     const serverLinks = _extractAllLinks(html, host);
     console.log(`[gdflix] visible links: ${serverLinks.length}`);
     serverLinks.forEach(l => console.log(`  → [${l.type}] ${l.label} :: ${l.url.slice(0, 90)}`));
 
     const finalServers = [];
 
-    // ── Step 4: POST — 3 variants try karo ───────────────────────────
+    // ── Step 4: POST — 3 variants ────────────────────────────────────
     const postVariants = [
       { action: 'original', key: staticKey, action_token: actionToken },
       { action: 'download', key: staticKey, action_token: actionToken },
@@ -252,10 +252,10 @@ async function _postBypass(fileId, host, jar, UA, { action, key, action_token })
   try { json = JSON.parse(bodyStr); } catch { return []; }
   if (!json) return [];
 
-  const servers      = [];
+  const servers       = [];
   const urlsToProcess = [];
 
-  for (const field of ['url', 'visit_url', 'download_url', 'link', 'direct']) {
+  for (const field of ['url', 'visit_url', 'download_url', 'link', 'direct', 'file_url']) {
     const v = json[field];
     if (v && typeof v === 'string' && v.startsWith('http')) urlsToProcess.push(v);
   }
@@ -286,7 +286,7 @@ async function _postBypass(fileId, host, jar, UA, { action, key, action_token })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  _extractAllLinks — host parameter added, new patterns added
+//  _extractAllLinks
 // ─────────────────────────────────────────────────────────────────────────────
 
 function _extractAllLinks(html, host = '') {
@@ -296,9 +296,7 @@ function _extractAllLinks(html, host = '') {
     seen.add(url);
     links.push({ type, url, label });
   };
-  let m;
 
-  // ── FIX: Relative URLs ko absolute banao ─────────────────────────
   const abs = (path) => {
     if (!path) return null;
     if (path.startsWith('http')) return path;
@@ -306,123 +304,125 @@ function _extractAllLinks(html, host = '') {
     return null;
   };
 
-  // foxcloud2 workers — Instant DL (PAGE PE YEH THA)
+  let m;
+
+  // ── Instant DL / foxcloud2 workers ───────────────────────────────
   const foxRe = /href=["'](https?:\/\/generate\.foxcloud2\.workers\.dev\/[^\s"'<>]+)["']/gi;
   while ((m = foxRe.exec(html)) !== null) push('instant', m[1], 'Instant DL [10GBPS]');
 
-  // BusyCDN / InstaDL
   const busyRe = /href=["'](https?:\/\/busycdn\.[^\s"'<>]+)["']/gi;
   while ((m = busyRe.exec(html)) !== null) push('instant', m[1], 'Instant DL [10GBPS]');
 
   const instadlRe = /href=["'](https?:\/\/[a-z0-9-]+\.instadl\.[^\s"'<>]+)["']/gi;
   while ((m = instadlRe.exec(html)) !== null) push('instant', m[1], 'Instant DL [10GBPS]');
 
-  // Any *.workers.dev generate links
   const workersRe = /href=["'](https?:\/\/[a-z0-9-]+\.workers\.dev\/\?url=[^\s"'<>]+)["']/gi;
   while ((m = workersRe.exec(html)) !== null) push('instant', m[1], 'Instant DL [Workers]');
 
-  // R2 public bucket (href)
+  // ── R2 public bucket ──────────────────────────────────────────────
   const r2HrefRe = /href=["'](https?:\/\/pub-[a-f0-9]+\.r2\.dev\/[^\s"'<>]+)["']/gi;
   while ((m = r2HrefRe.exec(html)) !== null) push('r2', m[1], 'Cloud Download [R2]');
 
-  // R2 embedded in JS
   const r2JsRe = /(https?:\/\/pub-[a-f0-9]+\.r2\.dev\/[a-f0-9]+\?token=[0-9]+)/g;
   while ((m = r2JsRe.exec(html)) !== null) push('r2', m[1], 'Cloud Download [R2]');
 
-  // /cloud/ — relative (SAME HOST)
+  // ── Cloud / ZipDisk — relative ────────────────────────────────────
   const cloudRelRe = /href=["'](\/cloud\/[^\s"'<>]+)["']/gi;
   while ((m = cloudRelRe.exec(html)) !== null) {
     const u = abs(m[1]);
     if (u) push('cloud', u, 'Fast Cloud / ZipDisk');
   }
 
-  // /cloud/ — absolute
   const cloudAbsRe = /href=["'](https?:\/\/[^\s"'<>]+\/cloud\/[^\s"'<>]+)["']/gi;
   while ((m = cloudAbsRe.exec(html)) !== null) push('cloud', m[1], 'Fast Cloud / ZipDisk');
 
-  // /cflare/ — relative
   const cflareRelRe = /href=["'](\/cflare\/[^\s"'<>]+)["']/gi;
   while ((m = cflareRelRe.exec(html)) !== null) {
     const u = abs(m[1]);
     if (u) push('cloud', u, 'Fast Cloud / Cflare');
   }
 
-  // /cflare/ — absolute
   const cflareAbsRe = /href=["'](https?:\/\/[^\s"'<>]+\/cflare\/[^\s"'<>]+)["']/gi;
   while ((m = cflareAbsRe.exec(html)) !== null) push('cloud', m[1], 'Fast Cloud / Cflare');
 
-  // bolt.indexserver.shop — MGT Direct (PAGE PE YEH THA)
+  // ── MGT / bolt.indexserver ────────────────────────────────────────
   const boltRe = /href=["'](https?:\/\/bolt\.indexserver\.shop\/[^\s"'<>]+)["']/gi;
   while ((m = boltRe.exec(html)) !== null) push('mgt', m[1], 'Direct Server [MGT]');
 
-  // speed-dl MGT
-  const mgtRe = /href=["'](https?:\/\/speed-dl\.[^\s"'<>]+)["']/gi;
-  while ((m = mgtRe.exec(html)) !== null) push('mgt', m[1], 'Direct Server [MGT]');
+  const idxSubRe = /href=["'](https?:\/\/[a-z0-9-]+\.indexserver\.shop\/[^\s"'<>]+)["']/gi;
+  while ((m = idxSubRe.exec(html)) !== null) push('mgt', m[1], 'Direct Server [MGT]');
 
-  // mxgserver workers
+  const speedRe = /href=["'](https?:\/\/[a-z0-9-]*speed-dl\.[^\s"'<>]+)["']/gi;
+  while ((m = speedRe.exec(html)) !== null) push('mgt', m[1], 'Direct Server [MGT]');
+
   const mxgRe = /href=["'](https?:\/\/[a-z0-9-]+\.mxgserver\.workers\.dev\/[^\s"'<>]+)["']/gi;
   while ((m = mxgRe.exec(html)) !== null) push('mgt', m[1], 'Direct Server [MGT]');
 
-  // PixelDrain
+  // ── MGT onclick patterns ──────────────────────────────────────────
+  const ocMgtRe = /onclick=["'][^"']*(?:window\.open|location(?:\.href)?)\s*[=(]\s*['"]?(https?:\/\/[^'")\s]+)['"]?[^"']*["']/gi;
+  while ((m = ocMgtRe.exec(html)) !== null) {
+    const c = _classifyUrl(m[1]);
+    if (c.type === 'mgt') push('mgt', m[1], 'Direct Server [MGT]');
+  }
+
+  // ── PixelDrain ────────────────────────────────────────────────────
   const pdRe = /href=["'](https?:\/\/pixeldrain(?:\.dev|\.com)\/u\/[a-zA-Z0-9]+)["']/gi;
   while ((m = pdRe.exec(html)) !== null) push('pixeldrain', m[1], 'PixelDrain DL');
 
-  // Telegram / FileGram
+  // ── Telegram / FileGram ───────────────────────────────────────────
   const tgRe = /href=["'](https?:\/\/filesgram\.xyz\/[^\s"'<>]+)["']/gi;
   while ((m = tgRe.exec(html)) !== null) push('telegram', m[1], 'Telegram File');
 
-  // GoFile — direct
+  // ── GoFile ────────────────────────────────────────────────────────
   const gfRe = /href=["'](https?:\/\/gofile\.io\/d\/[a-zA-Z0-9]+)["']/gi;
   while ((m = gfRe.exec(html)) !== null) push('gofile', m[1], 'GoFile Server');
 
-  // GoFile — goflix.sbs mirror
   const gfxRe = /href=["'](https?:\/\/goflix\.sbs\/[^\s"'<>]+)["']/gi;
   while ((m = gfxRe.exec(html)) !== null) push('gofile', m[1], 'GoFile [Multiup]');
 
-  // /realtime/multiup.php — GoFile generate (relative) (PAGE PE YEH THA)
   const multiupRelRe = /href=["'](\/realtime\/multiup\.php\?[^\s"'<>]+)["']/gi;
   while ((m = multiupRelRe.exec(html)) !== null) {
     const u = abs(m[1]);
     if (u) push('gofile', u, 'GoFile [Generate]');
   }
 
-  // HubCloud
+  // ── HubCloud ──────────────────────────────────────────────────────
   const hcRe = /href=["'](https?:\/\/hubcloud\.[a-z]+\/(?:drive|d|file)\/[a-zA-Z0-9_-]+)["']/gi;
   while ((m = hcRe.exec(html)) !== null) push('hubcloud', m[1], 'HubCloud Server');
 
-  // Google Drive
+  // ── Google Drive ──────────────────────────────────────────────────
   const gdRe = /href=["'](https?:\/\/drive\.google\.com\/[^\s"'<>]+)["']/gi;
   while ((m = gdRe.exec(html)) !== null) push('gdrive', m[1], 'Google Drive');
 
-  // Mega
+  // ── Mega ──────────────────────────────────────────────────────────
   const mgRe = /href=["'](https?:\/\/mega\.nz\/[^\s"'<>]+)["']/gi;
   while ((m = mgRe.exec(html)) !== null) push('mega', m[1], 'Mega.nz');
 
-  // MediaFire
+  // ── MediaFire ─────────────────────────────────────────────────────
   const mfRe = /href=["'](https?:\/\/[^\s"'<>]*mediafire[^\s"'<>]+)["']/gi;
   while ((m = mfRe.exec(html)) !== null) push('mediafire', m[1], 'MediaFire');
 
-  // BuzzHeavier
+  // ── BuzzHeavier ───────────────────────────────────────────────────
   const bzRe = /href=["'](https?:\/\/[^\s"'<>]*buzzheavier[^\s"'<>]+)["']/gi;
   while ((m = bzRe.exec(html)) !== null) push('buzzheavier', m[1], 'BuzzHeavier');
 
-  // FuckingFast
+  // ── FuckingFast ───────────────────────────────────────────────────
   const ffRe = /href=["'](https?:\/\/fuckingfast\.net\/[^\s"'<>]+)["']/gi;
   while ((m = ffRe.exec(html)) !== null) push('fuckingfast', m[1], 'FuckingFast');
 
-  // TeraBox
+  // ── TeraBox ───────────────────────────────────────────────────────
   const tbRe = /href=["'](https?:\/\/[^\s"'<>]*terabox[^\s"'<>]+)["']/gi;
   while ((m = tbRe.exec(html)) !== null) push('terabox', m[1], 'TeraBox');
 
-  // 1Fichier
+  // ── 1Fichier ──────────────────────────────────────────────────────
   const ofRe = /href=["'](https?:\/\/1fichier\.com\/[^\s"'<>]+)["']/gi;
   while ((m = ofRe.exec(html)) !== null) push('1fichier', m[1], '1Fichier');
 
-  // OneDrive
+  // ── OneDrive ──────────────────────────────────────────────────────
   const odRe = /href=["'](https?:\/\/1drv\.ms\/[^\s"'<>]+|https?:\/\/onedrive\.live[^\s"'<>]+)["']/gi;
   while ((m = odRe.exec(html)) !== null) push('onedrive', m[1], 'OneDrive');
 
-  // Dropbox
+  // ── Dropbox ───────────────────────────────────────────────────────
   const dboxRe = /href=["'](https?:\/\/[^\s"'<>]*dropbox\.com[^\s"'<>]+)["']/gi;
   while ((m = dboxRe.exec(html)) !== null) push('dropbox', m[1], 'Dropbox');
 
@@ -430,7 +430,7 @@ function _extractAllLinks(html, host = '') {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  _extractJsLinks — host parameter added
+//  _extractJsLinks
 // ─────────────────────────────────────────────────────────────────────────────
 
 function _extractJsLinks(html, host = '') {
@@ -472,7 +472,8 @@ function _extractJsLinks(html, host = '') {
       u.includes('cdn') || u.includes('r2') || u.includes('download') ||
       u.includes('busycdn') || u.includes('token') || u.includes('.mkv') ||
       u.includes('.mp4') || u.includes('pixeldrain') || u.includes('gofile') ||
-      u.includes('workers.dev') || u.includes('indexserver') || u.includes('foxcloud')
+      u.includes('workers.dev') || u.includes('indexserver') || u.includes('foxcloud') ||
+      u.includes('bolt.') || u.includes('speed-dl') || u.includes('mxgserver')
     ) {
       const c = _classifyUrl(u);
       push(c.type, u, c.label);
@@ -486,7 +487,7 @@ function _extractJsLinks(html, host = '') {
     push(c.type, m[1], c.label);
   }
 
-  // action= form targets — relative bhi
+  // action= form targets
   const actionRe = /action=["']([^"']+)["']/g;
   while ((m = actionRe.exec(html)) !== null) {
     const u = abs(m[1]);
@@ -503,6 +504,14 @@ function _extractJsLinks(html, host = '') {
   // bolt.indexserver in script tags
   const boltJsRe = /(https?:\/\/bolt\.indexserver\.shop\/[^\s"'<>]+)/g;
   while ((m = boltJsRe.exec(html)) !== null) push('mgt', m[1], 'Direct Server [MGT]');
+
+  // Any indexserver subdomain in script
+  const idxJsRe = /(https?:\/\/[a-z0-9-]+\.indexserver\.shop\/[^\s"'<>]+)/g;
+  while ((m = idxJsRe.exec(html)) !== null) push('mgt', m[1], 'Direct Server [MGT]');
+
+  // speed-dl in script
+  const speedJsRe = /(https?:\/\/[a-z0-9-]*speed-dl\.[^\s"'<>]+)/g;
+  while ((m = speedJsRe.exec(html)) !== null) push('mgt', m[1], 'Direct Server [MGT]');
 
   return links;
 }
@@ -565,7 +574,6 @@ async function _chainInstantDL(url, jar, UA, gdflixHost) {
     console.warn(`[gdflix] _chainInstantDL failed: ${e.message}`);
   }
 
-  // foxcloud redirect follow karo — final URL hi download link hai
   return [{ label: 'Instant DL [10GBPS]', url, server: 'busycdn', via: 'instadl-direct' }];
 }
 
@@ -601,31 +609,252 @@ async function _chainCloud(url, jar, UA, gdflixHost) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Chain: MGT / bolt.indexserver
+//  Chain: MGT / bolt.indexserver  (FULL REWRITE)
 // ─────────────────────────────────────────────────────────────────────────────
 
 async function _chainMGT(url, jar, UA, gdflixHost) {
+  // ── Pass 1: GET + redirect follow ────────────────────────────────
   try {
     const res      = await rawGet(url, {
       jar,
-      headers        : _headers(UA, `https://${gdflixHost}/`),
+      headers        : {
+        ..._headers(UA, `https://${gdflixHost}/`),
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
       followRedirects: true,
-      timeout        : 15000,
+      timeout        : 20000,
     });
     const finalUrl = res.finalUrl || url;
+    const html     = _decodeHtml(res.body || '');
 
-    if (finalUrl !== url) {
+    // Case A: redirect hi final DL link hai
+    if (
+      finalUrl !== url &&
+      !finalUrl.includes('indexserver') &&
+      !finalUrl.includes('mxgserver') &&
+      !finalUrl.includes('speed-dl') &&
+      finalUrl.startsWith('http')
+    ) {
       return [{ label: 'Direct Server [MGT]', url: finalUrl, server: 'mgt', via: 'mgt-redirect' }];
     }
 
-    const html   = _decodeHtml(res.body || '');
-    const dlLink = html.match(/href=["'](https?:\/\/[^"']*(?:\.mkv|\.mp4|\.r2\.dev|download)[^"']*)["']/i)?.[1];
-    if (dlLink) return [{ label: 'Direct Server [MGT]', url: dlLink, server: 'mgt', via: 'mgt-href' }];
+    // Case B: page parse — 8 patterns
+    const found = _mgtExtractFromPage(html, finalUrl, gdflixHost);
+    if (found.length > 0) return found;
+
+    // Case C: bolt.indexserver POST bypass
+    if (url.includes('indexserver') || url.includes('bolt.')) {
+      const postResult = await _mgtBoltPost(url, jar, UA, gdflixHost);
+      if (postResult.length > 0) return postResult;
+    }
+
+    // Case D: workers.dev query param
+    if (url.includes('workers.dev') || url.includes('mxgserver')) {
+      try {
+        const qUrl = new URL(url).searchParams.get('url');
+        if (qUrl) {
+          return [{ label: 'Direct Server [MGT]', url: decodeURIComponent(qUrl), server: 'mgt', via: 'mgt-workers-param' }];
+        }
+      } catch {}
+    }
+
   } catch (e) {
-    console.warn(`[gdflix] _chainMGT failed: ${e.message}`);
+    console.warn(`[gdflix] _chainMGT pass1 failed: ${e.message}`);
   }
 
+  // ── Pass 2: HEAD — Content-Type / Location check ──────────────────
+  try {
+    const head = await rawGet(url, {
+      jar,
+      headers        : _headers(UA, `https://${gdflixHost}/`),
+      followRedirects: true,
+      timeout        : 10000,
+      method         : 'HEAD',
+    });
+    const ct  = (head.headers?.['content-type'] || '').toLowerCase();
+    const loc = head.headers?.['location'] || head.finalUrl;
+    if (ct.includes('video') || ct.includes('octet-stream') || ct.includes('binary')) {
+      return [{ label: 'Direct Server [MGT]', url: loc || url, server: 'mgt', via: 'mgt-head-binary' }];
+    }
+    if (loc && loc !== url) {
+      return [{ label: 'Direct Server [MGT]', url: loc, server: 'mgt', via: 'mgt-head-redirect' }];
+    }
+  } catch {}
+
+  // Fallback
   return [{ label: 'Direct Server [MGT]', url, server: 'mgt', via: 'mgt-direct' }];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  _mgtExtractFromPage — 8 patterns, priority ordered
+// ─────────────────────────────────────────────────────────────────────────────
+
+function _mgtExtractFromPage(html, pageUrl, gdflixHost) {
+  const results = [];
+  const seen    = new Set();
+  const push    = (url, via) => {
+    if (!url || !url.startsWith('http') || seen.has(url)) return;
+    seen.add(url);
+    results.push({ label: 'Direct Server [MGT]', url, server: 'mgt', via });
+  };
+
+  let m;
+
+  // 1. Direct binary — .mkv / .mp4 / .zip / .rar href
+  const binRe = /href=["'](https?:\/\/[^"']+\.(?:mkv|mp4|avi|zip|rar|mov|ts|m2ts)[^"']*?)["']/gi;
+  while ((m = binRe.exec(html)) !== null) push(m[1], 'mgt-binary-href');
+
+  // 2. R2 bucket link
+  const r2Re = /href=["'](https?:\/\/pub-[a-f0-9]+\.r2\.dev\/[^"']+)["']/gi;
+  while ((m = r2Re.exec(html)) !== null) push(m[1], 'mgt-r2-href');
+
+  // 3. workers.dev links in page
+  const wkRe = /href=["'](https?:\/\/[a-z0-9-]+\.workers\.dev\/[^"']+)["']/gi;
+  while ((m = wkRe.exec(html)) !== null) push(m[1], 'mgt-workers-href');
+
+  // 4. window.open / window.location in JS
+  const winRe = /window\.(?:open|location(?:\.href)?)\s*[=(]\s*["'](https?:\/\/[^"']+)["']/g;
+  while ((m = winRe.exec(html)) !== null) {
+    const c = _classifyUrl(m[1]);
+    if (['mgt','r2','instant','cloud'].includes(c.type) || m[1].includes('download')) {
+      push(m[1], 'mgt-window-js');
+    }
+  }
+
+  // 5. onclick= href patterns
+  const ocRe = /onclick=["'][^"']*["'](https?:\/\/[^"']+)["'][^"']*["']/g;
+  while ((m = ocRe.exec(html)) !== null) push(m[1], 'mgt-onclick');
+
+  // 6. data-url / data-href
+  const duRe = /data-(?:url|href|link)=["'](https?:\/\/[^"']+)["']/g;
+  while ((m = duRe.exec(html)) !== null) {
+    const c = _classifyUrl(m[1]);
+    if (!['telegram','mega','gdrive'].includes(c.type)) push(m[1], 'mgt-data-attr');
+  }
+
+  // 7. fetch() / $.ajax url
+  const fetchRe = /(?:fetch|url)\s*[:(]\s*["'](https?:\/\/[^"']{20,})["']/g;
+  while ((m = fetchRe.exec(html)) !== null) {
+    if (m[1].includes('cdn') || m[1].includes('download') || m[1].includes('r2')) {
+      push(m[1], 'mgt-fetch-js');
+    }
+  }
+
+  // 8. var/const/let assignment — download-looking URLs
+  const varRe = /(?:var|const|let)\s+\w+\s*=\s*["'](https?:\/\/[^"']{30,})["']/g;
+  while ((m = varRe.exec(html)) !== null) {
+    const u = m[1];
+    if (
+      u.includes('cdn') || u.includes('r2') || u.includes('download') ||
+      u.includes('token') || u.includes('.mkv') || u.includes('.mp4') ||
+      u.includes('indexserver') || u.includes('mxgserver')
+    ) push(u, 'mgt-var-js');
+  }
+
+  return results;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  _mgtBoltPost — bolt.indexserver.shop POST bypass
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function _mgtBoltPost(url, jar, UA, gdflixHost) {
+  const parsedHost = new URL(url).hostname;
+
+  // Step 1: GET page — tokens extract karo
+  let pageHtml = '', pageToken = '', fileKey = '', actionToken = '';
+  try {
+    const r = await rawGet(url, {
+      jar,
+      headers: _headers(UA, `https://${gdflixHost}/`, 'cross-site', 'navigate'),
+      timeout: 15000,
+    });
+    pageHtml    = _decodeHtml(r.body || '');
+    pageToken   = pageHtml.match(/name=["']_token["']\s+value=["']([^"']+)["']/)?.[1]        || '';
+    fileKey     = pageHtml.match(/name=["']key["']\s+value=["']([^"']+)["']/)?.[1]           || '';
+    actionToken = pageHtml.match(/name=["']action_token["']\s+value=["']([^"']+)["']/)?.[1]  || '';
+
+    // Fallback: JS variable extraction
+    if (!fileKey)
+      fileKey = pageHtml.match(/var\s+key\s*=\s*["']([^"']+)["']/)?.[1] || '';
+    if (!actionToken)
+      actionToken = pageHtml.match(/var\s+action_token\s*=\s*["']([^"']+)["']/)?.[1] || '';
+
+    console.log(`[gdflix] bolt tokens: _token=${pageToken ? 'found' : 'empty'} key=${fileKey ? fileKey.slice(0,8)+'...' : 'empty'} action_token=${actionToken ? 'found' : 'empty'}`);
+  } catch (e) {
+    console.warn(`[gdflix] bolt GET failed: ${e.message}`);
+    return [];
+  }
+
+  // Step 2: POST variants
+  const variants = [
+    { action: 'download', _token: pageToken, key: fileKey, action_token: actionToken },
+    { action: 'original', _token: pageToken, key: fileKey, action_token: actionToken },
+    { action: 'direct',   _token: pageToken, key: fileKey },
+    { action: 'download', key: fileKey },
+  ];
+
+  for (const body of variants) {
+    // empty string values hatao
+    const cleanBody = Object.fromEntries(
+      Object.entries(body).filter(([, v]) => v !== '' && v !== undefined)
+    );
+
+    try {
+      await sleep(400 + Math.random() * 300);
+      const form = new URLSearchParams(cleanBody).toString();
+      const res  = await rawPost(url, {
+        jar,
+        headers: {
+          'User-Agent'      : UA,
+          'Content-Type'    : 'application/x-www-form-urlencoded',
+          'Referer'         : url,
+          'Origin'          : `https://${parsedHost}`,
+          'X-Requested-With': 'XMLHttpRequest',
+          'Accept'          : 'application/json, text/html, */*',
+          'Sec-Fetch-Site'  : 'same-origin',
+          'Sec-Fetch-Mode'  : 'cors',
+          'Sec-Fetch-Dest'  : 'empty',
+        },
+        body   : form,
+        timeout: 20000,
+      });
+
+      const bodyStr = typeof res.body === 'string' ? res.body : JSON.stringify(res.body || '');
+
+      // JSON response
+      if (bodyStr.trim().startsWith('{') || bodyStr.trim().startsWith('[')) {
+        let json = null;
+        try { json = JSON.parse(bodyStr); } catch { continue; }
+        for (const field of ['url', 'download_url', 'direct', 'link', 'visit_url', 'file_url', 'href']) {
+          const v = json?.[field];
+          if (v && typeof v === 'string' && v.startsWith('http')) {
+            console.log(`[gdflix] bolt POST json hit: ${field}=${v.slice(0,60)}`);
+            return [{ label: 'Direct Server [MGT]', url: v, server: 'mgt', via: `bolt-post-json-${cleanBody.action}` }];
+          }
+        }
+      }
+
+      // HTML response
+      const html  = _decodeHtml(bodyStr);
+      const found = _mgtExtractFromPage(html, url, gdflixHost);
+      if (found.length > 0) {
+        console.log(`[gdflix] bolt POST html hit: ${found.length} links`);
+        return found;
+      }
+
+      // Redirect header
+      const loc = res.headers?.['location'] || res.finalUrl;
+      if (loc && loc !== url && loc.startsWith('http')) {
+        console.log(`[gdflix] bolt POST redirect: ${loc.slice(0,60)}`);
+        return [{ label: 'Direct Server [MGT]', url: loc, server: 'mgt', via: `bolt-post-redirect-${cleanBody.action}` }];
+      }
+    } catch (e) {
+      console.warn(`[gdflix] bolt POST [${cleanBody.action}] failed: ${e.message}`);
+    }
+  }
+
+  return [];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -651,21 +880,17 @@ async function _chainGoFile(url) {
   // /realtime/multiup.php — generate karke redirect follow karo
   if (url.includes('/realtime/multiup.php')) {
     try {
-      const res = await rawGet(url, { followRedirects: true, timeout: 20000 });
-      const html = _decodeHtml(res.body || '');
+      const res      = await rawGet(url, { followRedirects: true, timeout: 20000 });
+      const html     = _decodeHtml(res.body || '');
       const finalUrl = res.finalUrl || url;
 
-      // Final URL gofile.io ho sakta hai
-      if (finalUrl.includes('gofile.io/d/')) {
-        return _chainGoFile(finalUrl);
-      }
+      if (finalUrl.includes('gofile.io/d/')) return _chainGoFile(finalUrl);
 
-      // HTML mein gofile link dhundo
       const gfM = html.match(/href=["'](https?:\/\/gofile\.io\/d\/[a-zA-Z0-9]+)["']/i);
       if (gfM) return _chainGoFile(gfM[1]);
 
       return [{ label: 'GoFile [Generate]', url: finalUrl || url, server: 'gofile', via: 'multiup-redirect' }];
-    } catch (e) {
+    } catch {
       return [{ label: 'GoFile [Generate]', url, server: 'gofile', via: 'multiup-direct' }];
     }
   }
@@ -819,8 +1044,13 @@ function _classifyUrl(url) {
                                                               return { type: 'instant',     url, label: 'Instant DL [10GBPS]' };
   if (url.includes('r2.dev'))                                 return { type: 'r2',          url, label: 'Cloud Download [R2]' };
   if (url.includes('/cloud/') || url.includes('/cflare/'))    return { type: 'cloud',       url, label: 'Fast Cloud / ZipDisk' };
-  if (url.includes('mxgserver') || url.includes('speed-dl') ||
-      url.includes('indexserver'))                             return { type: 'mgt',         url, label: 'Direct Server [MGT]' };
+  if (
+    url.includes('mxgserver') || url.includes('speed-dl') ||
+    url.includes('indexserver') || url.includes('bolt.') ||
+    (url.includes('workers.dev') && (
+      url.includes('mgt') || url.includes('dl') || url.includes('cdn')
+    ))
+  )                                                           return { type: 'mgt',         url, label: 'Direct Server [MGT]' };
   if (url.includes('pixeldrain'))                             return { type: 'pixeldrain',  url, label: 'PixelDrain' };
   if (url.includes('filesgram') || url.includes('t.me'))      return { type: 'telegram',    url, label: 'Telegram File' };
   if (url.includes('gofile.io') || url.includes('goflix.sbs') ||
