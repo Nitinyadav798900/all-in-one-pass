@@ -1,14 +1,14 @@
 'use strict';
 
 const BaseSite = require('../site-base');
-const { rawGet, CookieJar } = require('../http');
+const { rawGet, sleep, CookieJar } = require('../http');
 
 class Gyanigurus extends BaseSite {
   constructor() {
     super();
     this.name    = 'Gyanigurus';
     this.id      = 'gyanigurus';
-    this.version = '2.0.0';
+    this.version = '3.0.0';
     this.domains = ['gyanigurus.online'];
   }
 
@@ -46,33 +46,76 @@ class Gyanigurus extends BaseSite {
     if (page.status === 403) throw new Error('Gyanigurus: 403 blocked');
     if (page.status >= 400) throw new Error(`Gyanigurus: HTTP ${page.status}`);
 
-    const html  = page.body || '';
-    const links = _extractLinks(html);
+    const html     = page.body || '';
+    const rawLinks = _extractLinks(html);
 
-    console.log(`[gyanigurus] id=${id} found ${links.length} links`);
-    links.forEach(l => console.log(`  → [${l.server}] ${l.url}`));
+    console.log(`[gyanigurus] id=${id} found ${rawLinks.length} raw links`);
+    rawLinks.forEach(l => console.log(`  → [${l.server}] ${l.url}`));
 
-    if (links.length === 0) throw new Error('Gyanigurus: no links found');
+    if (rawLinks.length === 0) throw new Error('Gyanigurus: no links found');
+
+    // ── Chain each link through orchestrator ──────────────────────────
+    const orchestrator = this._orchestrator;
+    const finalServers = [];
+    const seen         = new Set();
+
+    const CHAINABLE = new Set([
+      'hubcloud','hubdrive','multicloud','drivehub',
+      'gdflix','gofile','pixeldrain','streamtape','voe',
+      'fastdl','sendnow',
+    ]);
+
+    for (const link of rawLinks) {
+      if (orchestrator && CHAINABLE.has(link.server)) {
+        try {
+          console.log(`[gyanigurus] chaining ${link.server}: ${link.url.slice(0, 70)}`);
+          const res = await orchestrator.bypass(link.url);
+          if (res && res.servers && res.servers.length > 0) {
+            for (const s of res.servers) {
+              if (seen.has(s.url)) continue;
+              seen.add(s.url);
+              finalServers.push({
+                ...s,
+                label : `[${link.label}→${s.label || s.server}]`,
+                via   : `gyanigurus→${link.server}`,
+              });
+            }
+            await sleep(200);
+            continue;
+          }
+        } catch (e) {
+          console.warn(`[gyanigurus] chain failed ${link.server}: ${e.message}`);
+        }
+      }
+
+      // fallback: return raw link
+      if (!seen.has(link.url)) {
+        seen.add(link.url);
+        finalServers.push(link);
+      }
+    }
+
+    if (finalServers.length === 0) throw new Error('Gyanigurus: all chains failed');
+
+    finalServers.sort((a, b) => _priority(a.server) - _priority(b.server));
 
     const title = html.match(/<title[^>]*>([^<]+)<\/title>/i);
     const meta  = { title: title ? title[1].trim() : id };
 
-    links.sort((a, b) => _priority(a.server) - _priority(b.server));
-
-    return this._result(id, meta, links, {
+    return this._result(id, meta, finalServers, {
       source_url : url,
-      link_count : links.length,
+      link_count : finalServers.length,
     });
   }
 }
 
-// ── Extract links — multiple strategies ──────────────────────────────────
+// ── Extract links — full aggressive scan ─────────────────────────────────
 
 function _extractLinks(html) {
   const results = [], seen = new Set();
 
   const push = (url) => {
-    try { url = new URL(url).href; } catch { return; }
+    try { url = new URL(url.trim()).href; } catch { return; }
     if (!url.startsWith('http') || seen.has(url)) return;
     seen.add(url);
     results.push({
@@ -86,25 +129,22 @@ function _extractLinks(html) {
 
   let m;
 
-  // Strategy 1: class="hover_a link" href
+  // Strategy 1: class hover_a link
   const re1 = /class=["'][^"']*hover_a[^"']*["'][^>]*href=["']([^"']+)["']/gi;
   while ((m = re1.exec(html)) !== null) push(m[1]);
 
-  // Strategy 2: href first then class
   const re2 = /href=["']([^"']+)["'][^>]*class=["'][^"']*hover_a[^"']*["']/gi;
   while ((m = re2.exec(html)) !== null) push(m[1]);
 
-  // Strategy 3: brute-force inside content_for_display section
-  // grab entire section including display:none
-  const secRe = /id=["']content_for_display["'][\s\S]*?<\/section>/i;
-  const sec   = html.match(secRe);
-  if (sec) {
+  // Strategy 2: entire content_for_display section (display:none — still in DOM)
+  const secMatch = html.match(/id=["']content_for_display["'][\s\S]*?<\/section>/i);
+  if (secMatch) {
     const hrefRe = /href=["'](https?:\/\/[^"']+)["']/gi;
-    while ((m = hrefRe.exec(sec[0])) !== null) push(m[1]);
+    while ((m = hrefRe.exec(secMatch[0])) !== null) push(m[1]);
   }
 
-  // Strategy 4: known hosts — scan full HTML
-  const knownRe = /href=["'](https?:\/\/(?:[^"']*\.)?(?:hubcloud\.mov|hubdrive\.blog|multicloudlinks\.com|drivehub\.lol|gdflix\.vip|gofile\.io|pixeldrain\.com|streamtape\.com|mega\.nz|drive\.google\.com|mediafire\.com)[^"']*)["']/gi;
+  // Strategy 3: brute-force known domains anywhere in HTML
+  const knownRe = /href=["'](https?:\/\/(?:[^"']*\.)?(?:hubcloud\.mov|hubdrive\.blog|multicloudlinks\.com|drivehub\.lol|gdflix\.vip|gofile\.io\/d|pixeldrain\.com|streamtape\.com|mega\.nz|drive\.google\.com|mediafire\.com|buzzheavier\.com|fuckingfast\.net|1fichier\.com|voe\.sx|fastdl\.rest|fastdl\.icu|send\.cm|send\.now)[^"']*)["']/gi;
   while ((m = knownRe.exec(html)) !== null) push(m[1]);
 
   return results;
@@ -112,28 +152,32 @@ function _extractLinks(html) {
 
 function _labelFor(url) {
   try {
-    const h = new URL(url).hostname.replace(/^www\./, '').split('.')[0];
+    const h = new URL(url).hostname.replace(/^www\.|^new\d*\./, '').split('.')[0];
     return h.charAt(0).toUpperCase() + h.slice(1);
   } catch { return 'Direct'; }
 }
 
 function _guessType(url) {
   const u = url.toLowerCase();
-  if (u.includes('hubcloud'))      return 'hubcloud';
-  if (u.includes('hubdrive'))      return 'hubdrive';
-  if (u.includes('multicloud'))    return 'multicloud';
-  if (u.includes('drivehub'))      return 'drivehub';
-  if (u.includes('gdflix'))        return 'gdflix';
-  if (u.includes('gofile'))        return 'gofile';
-  if (u.includes('pixeldrain'))    return 'pixeldrain';
-  if (u.includes('streamtape'))    return 'streamtape';
-  if (u.includes('mega.nz'))       return 'mega';
-  if (u.includes('drive.google'))  return 'gdrive';
-  if (u.includes('mediafire'))     return 'mediafire';
-  if (u.includes('buzzheavier'))   return 'buzzheavier';
-  if (u.includes('fuckingfast'))   return 'fuckingfast';
-  if (u.includes('1fichier'))      return '1fichier';
-  if (u.includes('voe'))           return 'voe';
+  if (u.includes('hubcloud'))          return 'hubcloud';
+  if (u.includes('hubdrive'))          return 'hubdrive';
+  if (u.includes('multicloudlinks') ||
+      u.includes('multicloud'))        return 'multicloud';
+  if (u.includes('drivehub'))          return 'drivehub';
+  if (u.includes('gdflix'))            return 'gdflix';
+  if (u.includes('gofile'))            return 'gofile';
+  if (u.includes('pixeldrain'))        return 'pixeldrain';
+  if (u.includes('streamtape'))        return 'streamtape';
+  if (u.includes('voe'))               return 'voe';
+  if (u.includes('mega.nz'))           return 'mega';
+  if (u.includes('drive.google'))      return 'gdrive';
+  if (u.includes('mediafire'))         return 'mediafire';
+  if (u.includes('buzzheavier'))       return 'buzzheavier';
+  if (u.includes('fuckingfast'))       return 'fuckingfast';
+  if (u.includes('1fichier'))          return '1fichier';
+  if (u.includes('fastdl'))            return 'fastdl';
+  if (u.includes('send.cm') ||
+      u.includes('send.now'))          return 'sendnow';
   return 'direct';
 }
 
@@ -141,7 +185,8 @@ function _priority(server) {
   const p = {
     hubcloud:0, multicloud:0, drivehub:1, hubdrive:1,
     gdflix:2, gofile:3, pixeldrain:4,
-    gdrive:5, mega:6, mediafire:7, streamtape:8,
+    gdrive:5, mega:6, mediafire:7,
+    streamtape:8, voe:9, fastdl:10,
   };
   return p[server] ?? 50;
 }
