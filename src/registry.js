@@ -19,6 +19,7 @@ const SITE_FILES = [
   'filepress.js',
   'fastilinks.js',
   'tamilmv.js',
+  'desiremovies.js',
 ];
 
 class SiteRegistry {
