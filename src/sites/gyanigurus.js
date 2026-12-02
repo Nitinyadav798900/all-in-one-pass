@@ -8,7 +8,7 @@ class Gyanigurus extends BaseSite {
     super();
     this.name    = 'Gyanigurus';
     this.id      = 'gyanigurus';
-    this.version = '4.0.0';
+    this.version = '5.0.0';
     this.domains = ['gyanigurus.online'];
   }
 
@@ -51,89 +51,44 @@ class Gyanigurus extends BaseSite {
     const rawLinks = _extractLinks(html);
 
     console.log(`[gyanigurus] id=${id} raw links: ${rawLinks.length}`);
-    rawLinks.forEach(l => console.log(`  raw → [${l.server}] ${l.url}`));
+    rawLinks.forEach(l => console.log(`  raw → [${l.type}] ${l.url}`));
 
     if (rawLinks.length === 0) throw new Error('Gyanigurus: no links found');
 
-    // ── Stage 2: Chain each link through its plugin ───────────────────
-    const orchestrator = this._orchestrator;
+    const title = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+    const meta  = { title: title ? title[1].trim() : id };
+
+    // ── Stage 2: Chain each link through its own plugin ───────────────
     const finalServers = [];
     const seen         = new Set();
 
-    const CHAINABLE = new Set([
-      'hubcloud', 'hubdrive', 'multicloud', 'drivehub',
-      'gdflix', 'gofile', 'pixeldrain', 'streamtape',
-      'voe', 'fastdl', 'sendnow',
-    ]);
-
     for (const link of rawLinks) {
-      console.log(`[gyanigurus] processing [${link.server}] ${link.url.slice(0,70)}`);
-
-      if (!orchestrator) {
-        // No orchestrator — return raw
-        if (!seen.has(link.url)) {
-          seen.add(link.url);
-          finalServers.push(link);
-        }
-        continue;
-      }
-
-      if (!CHAINABLE.has(link.server)) {
-        // Unknown type — return raw
-        if (!seen.has(link.url)) {
-          seen.add(link.url);
-          finalServers.push({ ...link, bypassed: false, via: 'gyanigurus-raw' });
-        }
-        continue;
-      }
-
-      // ── Deep bypass via orchestrator ──────────────────────────────
       try {
-        const res = await orchestrator.bypass(link.url);
-
-        if (res && res.servers && res.servers.length > 0) {
-          console.log(`[gyanigurus] ${link.server} → ${res.servers.length} deep links`);
-
-          for (const s of res.servers) {
-            if (!s.url || seen.has(s.url)) continue;
-            seen.add(s.url);
-            finalServers.push({
-              label    : `${link.label} → ${s.label || s.server}`,
-              url      : s.url,
-              server   : s.server,
-              bypassed : s.bypassed || false,
-              resumable: s.resumable || false,
-              size     : s.size,
-              filename : s.filename,
-              via      : `gyanigurus→${link.server}`,
-              quality  : link.quality,
-            });
-          }
-        } else {
-          // Plugin returned empty — keep raw link
-          console.warn(`[gyanigurus] ${link.server} returned no servers, keeping raw`);
-          if (!seen.has(link.url)) {
-            seen.add(link.url);
-            finalServers.push({ ...link, via: 'gyanigurus-raw-fallback' });
-          }
+        const chained = await _chainLink(link, jar);
+        for (const s of chained) {
+          if (!s.url || seen.has(s.url)) continue;
+          seen.add(s.url);
+          finalServers.push(s);
         }
       } catch (e) {
-        console.warn(`[gyanigurus] ${link.server} bypass error: ${e.message}`);
+        console.warn(`[gyanigurus] chain failed [${link.type}] ${link.url.slice(0,60)}: ${e.message}`);
         if (!seen.has(link.url)) {
           seen.add(link.url);
-          finalServers.push({ ...link, bypassed: false, via: 'gyanigurus-error-fallback' });
+          finalServers.push({
+            label   : link.label,
+            url     : link.url,
+            server  : link.type,
+            bypassed: false,
+            via     : 'gyanigurus-fallback',
+          });
         }
       }
-
-      await sleep(250);
+      await sleep(300);
     }
 
     if (finalServers.length === 0) throw new Error('Gyanigurus: all chains failed');
 
     finalServers.sort((a, b) => _priority(a.server) - _priority(b.server));
-
-    const title = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-    const meta  = { title: title ? title[1].trim() : id };
 
     return this._result(id, meta, finalServers, {
       source_url : url,
@@ -142,7 +97,193 @@ class Gyanigurus extends BaseSite {
   }
 }
 
-// ── Extract raw links from gyanigurus HTML ────────────────────────────────
+// ── Chain dispatcher — tamilmv style ─────────────────────────────────────
+
+async function _chainLink(link, jar) {
+  switch (link.type) {
+    case 'hubcloud':   return _chainHubcloud(link, jar);
+    case 'multicloud': return _chainMulticloud(link, jar);
+    case 'hubdrive':   return _chainHubdrive(link, jar);
+    case 'drivehub':   return _chainDrivehub(link, jar);
+    case 'gdflix':     return _chainGdflix(link, jar);
+    case 'gofile':     return _chainGofile(link, jar);
+    case 'pixeldrain': return _chainPixeldrain(link, jar);
+    case 'streamtape': return _chainStreamtape(link, jar);
+    case 'voe':        return _chainVoe(link, jar);
+    default:
+      return [{
+        label   : link.label,
+        url     : link.url,
+        server  : link.type,
+        bypassed: false,
+        via     : 'gyanigurus-direct',
+      }];
+  }
+}
+
+// ── HubCloud ──────────────────────────────────────────────────────────────
+
+async function _chainHubcloud(link, jar) {
+  const plugin = _loadPlugin('hubcloud');
+  if (!plugin) return [_raw(link)];
+  try {
+    const res = await plugin.bypass(link.url);
+    return _tagServers(res, 'gyanigurus→hubcloud', link.label);
+  } catch (e) {
+    console.warn(`[gyanigurus→hubcloud] ${e.message}`);
+    return [_raw(link)];
+  }
+}
+
+// ── MultiCloud ────────────────────────────────────────────────────────────
+
+async function _chainMulticloud(link, jar) {
+  const plugin = _loadPlugin('multicloud');
+  if (!plugin) return [_raw(link)];
+  try {
+    const res = await plugin.bypass(link.url);
+    return _tagServers(res, 'gyanigurus→multicloud', link.label);
+  } catch (e) {
+    console.warn(`[gyanigurus→multicloud] ${e.message}`);
+    return [_raw(link)];
+  }
+}
+
+// ── HubDrive ──────────────────────────────────────────────────────────────
+
+async function _chainHubdrive(link, jar) {
+  const plugin = _loadPlugin('hubdrive');
+  if (!plugin) return [_raw(link)];
+  try {
+    const res = await plugin.bypass(link.url);
+    return _tagServers(res, 'gyanigurus→hubdrive', link.label);
+  } catch (e) {
+    console.warn(`[gyanigurus→hubdrive] ${e.message}`);
+    return [_raw(link)];
+  }
+}
+
+// ── DriveHub ──────────────────────────────────────────────────────────────
+
+async function _chainDrivehub(link, jar) {
+  const plugin = _loadPlugin('drivehub');
+  if (!plugin) return [_raw(link)];
+  try {
+    const res = await plugin.bypass(link.url);
+    return _tagServers(res, 'gyanigurus→drivehub', link.label);
+  } catch (e) {
+    console.warn(`[gyanigurus→drivehub] ${e.message}`);
+    return [_raw(link)];
+  }
+}
+
+// ── GDFlix ────────────────────────────────────────────────────────────────
+
+async function _chainGdflix(link, jar) {
+  const plugin = _loadPlugin('gdflix');
+  if (!plugin) return [_raw(link)];
+  try {
+    const res = await plugin.bypass(link.url);
+    return _tagServers(res, 'gyanigurus→gdflix', link.label);
+  } catch (e) {
+    console.warn(`[gyanigurus→gdflix] ${e.message}`);
+    return [_raw(link)];
+  }
+}
+
+// ── GoFile ────────────────────────────────────────────────────────────────
+
+async function _chainGofile(link, jar) {
+  const plugin = _loadPlugin('gofile');
+  if (!plugin) return [_raw(link)];
+  try {
+    const res = await plugin.bypass(link.url);
+    return _tagServers(res, 'gyanigurus→gofile', link.label);
+  } catch (e) {
+    console.warn(`[gyanigurus→gofile] ${e.message}`);
+    return [_raw(link)];
+  }
+}
+
+// ── PixelDrain ────────────────────────────────────────────────────────────
+
+async function _chainPixeldrain(link, jar) {
+  const plugin = _loadPlugin('pixeldrain');
+  if (!plugin) return [_raw(link)];
+  try {
+    const res = await plugin.bypass(link.url);
+    return _tagServers(res, 'gyanigurus→pixeldrain', link.label);
+  } catch (e) {
+    console.warn(`[gyanigurus→pixeldrain] ${e.message}`);
+    return [_raw(link)];
+  }
+}
+
+// ── StreamTape ────────────────────────────────────────────────────────────
+
+async function _chainStreamtape(link, jar) {
+  const plugin = _loadPlugin('streamtape');
+  if (!plugin) return [_raw(link)];
+  try {
+    const res = await plugin.bypass(link.url);
+    return _tagServers(res, 'gyanigurus→streamtape', link.label);
+  } catch (e) {
+    console.warn(`[gyanigurus→streamtape] ${e.message}`);
+    return [_raw(link)];
+  }
+}
+
+// ── VOE ───────────────────────────────────────────────────────────────────
+
+async function _chainVoe(link, jar) {
+  const plugin = _loadPlugin('voe');
+  if (!plugin) return [_raw(link)];
+  try {
+    const res = await plugin.bypass(link.url);
+    return _tagServers(res, 'gyanigurus→voe', link.label);
+  } catch (e) {
+    console.warn(`[gyanigurus→voe] ${e.message}`);
+    return [_raw(link)];
+  }
+}
+
+// ── Plugin loader — lazy require ──────────────────────────────────────────
+
+const _pluginCache = {};
+function _loadPlugin(id) {
+  if (_pluginCache[id]) return _pluginCache[id];
+  try {
+    const p = require(`./${id}`);
+    _pluginCache[id] = p;
+    return p;
+  } catch (e) {
+    console.warn(`[gyanigurus] plugin ${id} load failed: ${e.message}`);
+    return null;
+  }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+function _tagServers(res, via, parentLabel) {
+  if (!res || !res.servers || res.servers.length === 0) return [];
+  return res.servers.map(s => ({
+    ...s,
+    label: `${parentLabel} → ${s.label || s.server}`,
+    via,
+  }));
+}
+
+function _raw(link) {
+  return {
+    label   : link.label,
+    url     : link.url,
+    server  : link.type,
+    bypassed: false,
+    via     : 'gyanigurus-raw',
+  };
+}
+
+// ── Link extractor ────────────────────────────────────────────────────────
 
 function _extractLinks(html) {
   const results = [], seen = new Set();
@@ -152,56 +293,29 @@ function _extractLinks(html) {
     try { url = new URL(rawUrl.trim()).href; } catch { return; }
     if (!url.startsWith('http') || seen.has(url)) return;
     seen.add(url);
-    const server = _guessType(url);
-    results.push({
-      label   : _labelFor(url),
-      url,
-      server,
-      bypassed: false,
-      via     : 'gyanigurus',
-    });
+    const type = _guessType(url);
+    results.push({ label: _labelFor(url), url, type });
   };
 
   let m;
 
-  // 1. class="hover_a link" — both attribute orders
+  // hover_a class — both orders
   const re1 = /class=["'][^"']*hover_a[^"']*["'][^>]*href=["']([^"']+)["']/gi;
   while ((m = re1.exec(html)) !== null) push(m[1]);
 
   const re2 = /href=["']([^"']+)["'][^>]*class=["'][^"']*hover_a[^"']*["']/gi;
   while ((m = re2.exec(html)) !== null) push(m[1]);
 
-  // 2. Full content_for_display section scan (display:none — DOM still parseable)
+  // content_for_display section — full scan
   const secMatch = html.match(/id=["']content_for_display["'][\s\S]{0,50000}?<\/section>/i);
   if (secMatch) {
     const hrefRe = /href=["'](https?:\/\/[^"']{10,})["']/gi;
     while ((m = hrefRe.exec(secMatch[0])) !== null) push(m[1]);
   }
 
-  // 3. Brute-force: known domains anywhere in HTML
-  const knownPattern = new RegExp(
-    'href=["\\'](https?:\\/\\/(?:[^"\\']*\\.)?(?:' +
-    'hubcloud\\.mov|hubcloud\\.lol|hubcloud\\.art|' +
-    'hubdrive\\.blog|hubdrive\\.lol|' +
-    'multicloudlinks\\.com|new\\d*\\.multicloudlinks\\.com|' +
-    'drivehub\\.lol|drivehub\\.art|' +
-    'gdflix\\.vip|gdflix\\.lol|' +
-    'gofile\\.io\\/d|' +
-    'pixeldrain\\.com|' +
-    'streamtape\\.com|streamtape\\.net|' +
-    'voe\\.sx|' +
-    'send\\.cm|send\\.now|' +
-    'fastdl\\.rest|fastdl\\.icu|fastdl\\.top|fastdl\\.lol|' +
-    'mega\\.nz|' +
-    'drive\\.google\\.com|' +
-    'mediafire\\.com|' +
-    'buzzheavier\\.com|' +
-    'fuckingfast\\.net|' +
-    '1fichier\\.com' +
-    ')[^"\\']*)["\\'\\s]',
-    'gi'
-  );
-  while ((m = knownPattern.exec(html)) !== null) push(m[1]);
+  // brute force known domains
+  const knownRe = /href=["'](https?:\/\/[^"']*(?:hubcloud\.(?:mov|lol|art|me)|hubdrive\.(?:blog|lol)|multicloudlinks\.com|drivehub\.(?:lol|art)|gdflix\.(?:vip|lol)|gofile\.io\/d|pixeldrain\.com|streamtape\.(?:com|net)|voe\.sx|send\.cm|send\.now|fastdl\.(?:rest|icu|top|lol)|mega\.nz|drive\.google\.com|mediafire\.com|buzzheavier\.com|fuckingfast\.net|1fichier\.com)[^"']*)["']/gi;
+  while ((m = knownRe.exec(html)) !== null) push(m[1]);
 
   return results;
 }
@@ -209,9 +323,7 @@ function _extractLinks(html) {
 function _labelFor(url) {
   try {
     const h = new URL(url).hostname
-      .replace(/^www\./, '')
-      .replace(/^new\d+\./, '')
-      .split('.')[0];
+      .replace(/^www\./, '').replace(/^new\d+\./, '').split('.')[0];
     return h.charAt(0).toUpperCase() + h.slice(1);
   } catch { return 'Direct'; }
 }
@@ -248,7 +360,6 @@ function _priority(server) {
     pixeldrain:5, gdrive:6,
     mega:7, mediafire:8,
     streamtape:9, voe:10,
-    fastdl:11, sendnow:12,
     direct:50,
   };
   return p[server] ?? 30;
