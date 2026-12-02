@@ -20,6 +20,7 @@ const SITE_FILES = [
   'fastilinks.js',
   'tamilmv.js',
   'desiremovies.js',
+  'gyanigurus.js',
 ];
 
 class SiteRegistry {
