@@ -8,7 +8,7 @@ class Gyanigurus extends BaseSite {
     super();
     this.name    = 'Gyanigurus';
     this.id      = 'gyanigurus';
-    this.version = '3.0.0';
+    this.version = '4.0.0';
     this.domains = ['gyanigurus.online'];
   }
 
@@ -30,6 +30,7 @@ class Gyanigurus extends BaseSite {
     const { id, host } = this.extract(url);
     const jar = new CookieJar();
 
+    // ── Stage 1: Fetch gyanigurus page ───────────────────────────────
     const page = await rawGet(url, {
       jar,
       referer : `https://${host}/`,
@@ -49,50 +50,82 @@ class Gyanigurus extends BaseSite {
     const html     = page.body || '';
     const rawLinks = _extractLinks(html);
 
-    console.log(`[gyanigurus] id=${id} found ${rawLinks.length} raw links`);
-    rawLinks.forEach(l => console.log(`  → [${l.server}] ${l.url}`));
+    console.log(`[gyanigurus] id=${id} raw links: ${rawLinks.length}`);
+    rawLinks.forEach(l => console.log(`  raw → [${l.server}] ${l.url}`));
 
     if (rawLinks.length === 0) throw new Error('Gyanigurus: no links found');
 
-    // ── Chain each link through orchestrator ──────────────────────────
+    // ── Stage 2: Chain each link through its plugin ───────────────────
     const orchestrator = this._orchestrator;
     const finalServers = [];
     const seen         = new Set();
 
     const CHAINABLE = new Set([
-      'hubcloud','hubdrive','multicloud','drivehub',
-      'gdflix','gofile','pixeldrain','streamtape','voe',
-      'fastdl','sendnow',
+      'hubcloud', 'hubdrive', 'multicloud', 'drivehub',
+      'gdflix', 'gofile', 'pixeldrain', 'streamtape',
+      'voe', 'fastdl', 'sendnow',
     ]);
 
     for (const link of rawLinks) {
-      if (orchestrator && CHAINABLE.has(link.server)) {
-        try {
-          console.log(`[gyanigurus] chaining ${link.server}: ${link.url.slice(0, 70)}`);
-          const res = await orchestrator.bypass(link.url);
-          if (res && res.servers && res.servers.length > 0) {
-            for (const s of res.servers) {
-              if (seen.has(s.url)) continue;
-              seen.add(s.url);
-              finalServers.push({
-                ...s,
-                label : `[${link.label}→${s.label || s.server}]`,
-                via   : `gyanigurus→${link.server}`,
-              });
-            }
-            await sleep(200);
-            continue;
+      console.log(`[gyanigurus] processing [${link.server}] ${link.url.slice(0,70)}`);
+
+      if (!orchestrator) {
+        // No orchestrator — return raw
+        if (!seen.has(link.url)) {
+          seen.add(link.url);
+          finalServers.push(link);
+        }
+        continue;
+      }
+
+      if (!CHAINABLE.has(link.server)) {
+        // Unknown type — return raw
+        if (!seen.has(link.url)) {
+          seen.add(link.url);
+          finalServers.push({ ...link, bypassed: false, via: 'gyanigurus-raw' });
+        }
+        continue;
+      }
+
+      // ── Deep bypass via orchestrator ──────────────────────────────
+      try {
+        const res = await orchestrator.bypass(link.url);
+
+        if (res && res.servers && res.servers.length > 0) {
+          console.log(`[gyanigurus] ${link.server} → ${res.servers.length} deep links`);
+
+          for (const s of res.servers) {
+            if (!s.url || seen.has(s.url)) continue;
+            seen.add(s.url);
+            finalServers.push({
+              label    : `${link.label} → ${s.label || s.server}`,
+              url      : s.url,
+              server   : s.server,
+              bypassed : s.bypassed || false,
+              resumable: s.resumable || false,
+              size     : s.size,
+              filename : s.filename,
+              via      : `gyanigurus→${link.server}`,
+              quality  : link.quality,
+            });
           }
-        } catch (e) {
-          console.warn(`[gyanigurus] chain failed ${link.server}: ${e.message}`);
+        } else {
+          // Plugin returned empty — keep raw link
+          console.warn(`[gyanigurus] ${link.server} returned no servers, keeping raw`);
+          if (!seen.has(link.url)) {
+            seen.add(link.url);
+            finalServers.push({ ...link, via: 'gyanigurus-raw-fallback' });
+          }
+        }
+      } catch (e) {
+        console.warn(`[gyanigurus] ${link.server} bypass error: ${e.message}`);
+        if (!seen.has(link.url)) {
+          seen.add(link.url);
+          finalServers.push({ ...link, bypassed: false, via: 'gyanigurus-error-fallback' });
         }
       }
 
-      // fallback: return raw link
-      if (!seen.has(link.url)) {
-        seen.add(link.url);
-        finalServers.push(link);
-      }
+      await sleep(250);
     }
 
     if (finalServers.length === 0) throw new Error('Gyanigurus: all chains failed');
@@ -109,19 +142,21 @@ class Gyanigurus extends BaseSite {
   }
 }
 
-// ── Extract links — full aggressive scan ─────────────────────────────────
+// ── Extract raw links from gyanigurus HTML ────────────────────────────────
 
 function _extractLinks(html) {
   const results = [], seen = new Set();
 
-  const push = (url) => {
-    try { url = new URL(url.trim()).href; } catch { return; }
+  const push = (rawUrl) => {
+    let url;
+    try { url = new URL(rawUrl.trim()).href; } catch { return; }
     if (!url.startsWith('http') || seen.has(url)) return;
     seen.add(url);
+    const server = _guessType(url);
     results.push({
       label   : _labelFor(url),
       url,
-      server  : _guessType(url),
+      server,
       bypassed: false,
       via     : 'gyanigurus',
     });
@@ -129,66 +164,94 @@ function _extractLinks(html) {
 
   let m;
 
-  // Strategy 1: class hover_a link
+  // 1. class="hover_a link" — both attribute orders
   const re1 = /class=["'][^"']*hover_a[^"']*["'][^>]*href=["']([^"']+)["']/gi;
   while ((m = re1.exec(html)) !== null) push(m[1]);
 
   const re2 = /href=["']([^"']+)["'][^>]*class=["'][^"']*hover_a[^"']*["']/gi;
   while ((m = re2.exec(html)) !== null) push(m[1]);
 
-  // Strategy 2: entire content_for_display section (display:none — still in DOM)
-  const secMatch = html.match(/id=["']content_for_display["'][\s\S]*?<\/section>/i);
+  // 2. Full content_for_display section scan (display:none — DOM still parseable)
+  const secMatch = html.match(/id=["']content_for_display["'][\s\S]{0,50000}?<\/section>/i);
   if (secMatch) {
-    const hrefRe = /href=["'](https?:\/\/[^"']+)["']/gi;
+    const hrefRe = /href=["'](https?:\/\/[^"']{10,})["']/gi;
     while ((m = hrefRe.exec(secMatch[0])) !== null) push(m[1]);
   }
 
-  // Strategy 3: brute-force known domains anywhere in HTML
-  const knownRe = /href=["'](https?:\/\/(?:[^"']*\.)?(?:hubcloud\.mov|hubdrive\.blog|multicloudlinks\.com|drivehub\.lol|gdflix\.vip|gofile\.io\/d|pixeldrain\.com|streamtape\.com|mega\.nz|drive\.google\.com|mediafire\.com|buzzheavier\.com|fuckingfast\.net|1fichier\.com|voe\.sx|fastdl\.rest|fastdl\.icu|send\.cm|send\.now)[^"']*)["']/gi;
-  while ((m = knownRe.exec(html)) !== null) push(m[1]);
+  // 3. Brute-force: known domains anywhere in HTML
+  const knownPattern = new RegExp(
+    'href=["\\'](https?:\\/\\/(?:[^"\\']*\\.)?(?:' +
+    'hubcloud\\.mov|hubcloud\\.lol|hubcloud\\.art|' +
+    'hubdrive\\.blog|hubdrive\\.lol|' +
+    'multicloudlinks\\.com|new\\d*\\.multicloudlinks\\.com|' +
+    'drivehub\\.lol|drivehub\\.art|' +
+    'gdflix\\.vip|gdflix\\.lol|' +
+    'gofile\\.io\\/d|' +
+    'pixeldrain\\.com|' +
+    'streamtape\\.com|streamtape\\.net|' +
+    'voe\\.sx|' +
+    'send\\.cm|send\\.now|' +
+    'fastdl\\.rest|fastdl\\.icu|fastdl\\.top|fastdl\\.lol|' +
+    'mega\\.nz|' +
+    'drive\\.google\\.com|' +
+    'mediafire\\.com|' +
+    'buzzheavier\\.com|' +
+    'fuckingfast\\.net|' +
+    '1fichier\\.com' +
+    ')[^"\\']*)["\\'\\s]',
+    'gi'
+  );
+  while ((m = knownPattern.exec(html)) !== null) push(m[1]);
 
   return results;
 }
 
 function _labelFor(url) {
   try {
-    const h = new URL(url).hostname.replace(/^www\.|^new\d*\./, '').split('.')[0];
+    const h = new URL(url).hostname
+      .replace(/^www\./, '')
+      .replace(/^new\d+\./, '')
+      .split('.')[0];
     return h.charAt(0).toUpperCase() + h.slice(1);
   } catch { return 'Direct'; }
 }
 
 function _guessType(url) {
   const u = url.toLowerCase();
-  if (u.includes('hubcloud'))          return 'hubcloud';
-  if (u.includes('hubdrive'))          return 'hubdrive';
+  if (u.includes('hubcloud'))                           return 'hubcloud';
+  if (u.includes('hubdrive'))                           return 'hubdrive';
   if (u.includes('multicloudlinks') ||
-      u.includes('multicloud'))        return 'multicloud';
-  if (u.includes('drivehub'))          return 'drivehub';
-  if (u.includes('gdflix'))            return 'gdflix';
-  if (u.includes('gofile'))            return 'gofile';
-  if (u.includes('pixeldrain'))        return 'pixeldrain';
-  if (u.includes('streamtape'))        return 'streamtape';
-  if (u.includes('voe'))               return 'voe';
-  if (u.includes('mega.nz'))           return 'mega';
-  if (u.includes('drive.google'))      return 'gdrive';
-  if (u.includes('mediafire'))         return 'mediafire';
-  if (u.includes('buzzheavier'))       return 'buzzheavier';
-  if (u.includes('fuckingfast'))       return 'fuckingfast';
-  if (u.includes('1fichier'))          return '1fichier';
-  if (u.includes('fastdl'))            return 'fastdl';
-  if (u.includes('send.cm') ||
-      u.includes('send.now'))          return 'sendnow';
+      u.includes('multicloud'))                         return 'multicloud';
+  if (u.includes('drivehub'))                           return 'drivehub';
+  if (u.includes('gdflix'))                             return 'gdflix';
+  if (u.includes('gofile'))                             return 'gofile';
+  if (u.includes('pixeldrain'))                         return 'pixeldrain';
+  if (u.includes('streamtape'))                         return 'streamtape';
+  if (u.includes('voe'))                                return 'voe';
+  if (u.includes('mega.nz'))                            return 'mega';
+  if (u.includes('drive.google'))                       return 'gdrive';
+  if (u.includes('mediafire'))                          return 'mediafire';
+  if (u.includes('buzzheavier'))                        return 'buzzheavier';
+  if (u.includes('fuckingfast'))                        return 'fuckingfast';
+  if (u.includes('1fichier'))                           return '1fichier';
+  if (u.includes('fastdl'))                             return 'fastdl';
+  if (u.includes('send.cm') || u.includes('send.now')) return 'sendnow';
   return 'direct';
 }
 
 function _priority(server) {
   const p = {
-    hubcloud:0, multicloud:0, drivehub:1, hubdrive:1,
-    gdflix:2, gofile:3, pixeldrain:4,
-    gdrive:5, mega:6, mediafire:7,
-    streamtape:8, voe:9, fastdl:10,
+    r2:0, cdn:0,
+    hubcloud:1, multicloud:1,
+    drivehub:2, hubdrive:2,
+    gdflix:3, gofile:4,
+    pixeldrain:5, gdrive:6,
+    mega:7, mediafire:8,
+    streamtape:9, voe:10,
+    fastdl:11, sendnow:12,
+    direct:50,
   };
-  return p[server] ?? 50;
+  return p[server] ?? 30;
 }
 
 module.exports = new Gyanigurus();
