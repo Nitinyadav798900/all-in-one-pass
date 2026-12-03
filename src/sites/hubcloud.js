@@ -16,10 +16,11 @@ class HubCloud extends BaseSite {
   }
 
   extract(url) {
-    const u     = new URL(url);
-    const match = u.pathname.match(/\/(?:drive|d)\/([a-zA-Z0-9_-]+)/);
-    if (!match) throw new Error('HubCloud: cannot extract file ID from URL');
-    return { id: match[1], host: u.hostname };
+    const u = new URL(url);
+    // /drive/ID, /video/ID, /d/ID, /file/ID, /v/ID
+    const m = u.pathname.match(/\/(?:drive|video|d|file|v)\/([a-zA-Z0-9_-]+)/);
+    if (!m) throw new Error(`HubCloud: cannot extract ID from ${u.pathname}`);
+    return { id: m[1], host: u.hostname };
   }
 
   validate(html) {
