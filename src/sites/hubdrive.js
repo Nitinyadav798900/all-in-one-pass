@@ -3,16 +3,6 @@
 const BaseSite = require('../site-base');
 const { rawGet, rawPost, sleep, CookieJar } = require('../http');
 
-/**
- * HubDrive bypass — with chain support
- * HubDrive page ke andar ye links ho sakte hain:
- *   - HubCloud links  → chain bypass
- *   - Direct R2/S3    → direct
- *   - Google Drive    → direct
- *   - PixelDrain      → direct
- *   - GoFile          → chain bypass
- *   - MediaFire       → direct
- */
 class HubDrive extends BaseSite {
   constructor() {
     super();
@@ -20,357 +10,319 @@ class HubDrive extends BaseSite {
     this.id      = 'hubdrive';
     this.version = '2.0.0';
     this.domains = [
-      'hubdrive.blog',
-      'hubdrive.de',
-      'hubdrive.mom',
-      'hubdrive.pro',
+      'hubdrive.blog', 'hubdrive.lol', 'hubdrive.art',
+      'hubdrive.me',   'hubdrive.de',  'hubdrive.mom',
+      'hubdrive.hair', 'hubdrive.dad', 'hubdrive.vip',
     ];
   }
 
-  // hubdrive.js — extract() mein ye pattern update karo
-extract(url) {
-  const u = new URL(url);
-  // supports /file/ID, /d/ID, /drive/ID, /v/ID
-  const m = u.pathname.match(/\/(?:file|d|drive|v)\/([a-zA-Z0-9_-]+)/);
-  if (!m) throw new Error(`HubDrive: cannot extract ID from ${u.pathname}`);
-  return { id: m[1], host: u.hostname };
-}
+  extract(url) {
+    const u = new URL(url);
+    // /file/ID, /d/ID, /drive/ID, /v/ID, /video/ID
+    const m = u.pathname.match(/\/(?:file|d|drive|v|video)\/([a-zA-Z0-9_-]+)/);
+    if (!m) throw new Error(`HubDrive: cannot extract ID from ${u.pathname}`);
+    return { id: m[1], host: u.hostname };
+  }
 
   validate(html) {
     return {
-      valid : html.length > 300,
-      reason: 'HubDrive: empty page',
+      valid : html.includes('download') || html.includes('gdrive') ||
+              html.includes('pixeldrain') || html.includes('r2.'),
+      reason: 'Missing HubDrive page structure',
     };
   }
 
   async bypass(url) {
     const { id, host } = this.extract(url);
-    const jar = new CookieJar();
+    const jar          = new CookieJar();
 
-    // ── Stage 1: Page load ───────────────────────────────────────────
+    // ── Stage 1: GET page ─────────────────────────────────────────────
     const page = await rawGet(url, {
-      referer: `https://${host}/`,
       jar,
+      referer : 'https://www.google.com/',
+      headers : {
+        'Accept'          : 'text/html,application/xhtml+xml,*/*;q=0.8',
+        'Accept-Language' : 'en-US,en;q=0.9',
+        'Sec-Fetch-Dest'  : 'document',
+        'Sec-Fetch-Mode'  : 'navigate',
+        'Sec-Fetch-Site'  : 'none',
+      },
+      timeout: 15000,
     });
 
-    if (page.status === 404) throw new Error(`HubDrive: file not found (${id})`);
+    if (page.status === 403) throw new Error('HubDrive: 403 blocked');
+    if (page.status >= 400) throw new Error(`HubDrive: HTTP ${page.status}`);
 
-    const meta = _parseMeta(page.body, id);
+    const html1 = page.body || '';
 
-    // ── Stage 2: Sab intermediate links nikalo ───────────────────────
-    // Ye links doosri sites ke hote hain — HubCloud, GoFile etc.
-    const intermediateLinks = _extractIntermediateLinks(page.body, host);
-    console.log(`[hubdrive] intermediate links found: ${intermediateLinks.length}`);
-    intermediateLinks.forEach(l => console.log(`  → ${l.type}: ${l.url}`));
-
-    // ── Stage 3: Chain bypass ────────────────────────────────────────
-    // Agar intermediate links hain toh unhe bypass karo
-    if (intermediateLinks.length > 0) {
-      const allServers = [];
-
-      for (const link of intermediateLinks) {
-        try {
-          if (link.type === 'hubcloud') {
-            // HubCloud bypass chain
-            const hubcloudResult = await _bypassHubCloud(link.url);
-            if (hubcloudResult.length > 0) {
-              allServers.push(...hubcloudResult.map(s => ({
-                ...s,
-                label: `[HubCloud] ${s.label}`,
-                via  : 'hubcloud',
-              })));
-            }
-          } else if (link.type === 'gofile') {
-            // GoFile bypass chain
-            const gofileResult = await _bypassGoFile(link.url);
-            if (gofileResult.length > 0) {
-              allServers.push(...gofileResult.map(s => ({
-                ...s,
-                label: `[GoFile] ${s.label}`,
-                via  : 'gofile',
-              })));
-            }
-          } else if (link.type === 'multicloud') {
-            // MultiCloud page load karke links nikalo
-            const mcResult = await _bypassMultiCloud(link.url, jar);
-            if (mcResult.length > 0) {
-              allServers.push(...mcResult.map(s => ({
-                ...s,
-                label: `[MultiCloud] ${s.label}`,
-                via  : 'multicloud',
-              })));
-            }
-          } else {
-            // Direct link — seedha add karo
-            allServers.push({
-              label : link.label,
-              url   : link.url,
-              server: link.type,
-              via   : 'direct',
-            });
-          }
-        } catch (e) {
-          console.warn(`[hubdrive] chain failed for ${link.type}: ${e.message}`);
-          // Chain fail ho toh bhi original link add karo
-          allServers.push({
-            label : link.label,
-            url   : link.url,
-            server: link.type,
-            via   : 'direct-fallback',
-          });
-        }
-      }
-
-      if (allServers.length > 0) {
-        return this._result(id, meta, allServers);
-      }
+    // ── Check: direct links already on page ───────────────────────────
+    const directLinks = _parseDownloadLinks(html1);
+    if (directLinks.length > 0) {
+      console.log(`[hubdrive] direct links found on page: ${directLinks.length}`);
+      const meta = _parseMeta(html1, id);
+      directLinks.sort((a, b) => _priority(a.server) - _priority(b.server));
+      return this._result(id, meta, directLinks, { host });
     }
 
-    // ── Stage 4: Direct links page pe hi hain? ───────────────────────
-    const directServers = _parseDirectLinks(page.body);
-    if (directServers.length > 0) {
-      return this._result(id, meta, directServers);
-    }
+    // ── Stage 2: Extract form + POST ─────────────────────────────────
+    const form = _extractForm(html1);
+    console.log('[hubdrive] form:', JSON.stringify(form));
 
-    // ── Stage 5: POST endpoints try karo ─────────────────────────────
-    await sleep(1500);
-    const csrf    = _extractCsrf(page.body);
-    const postBody = { _token: csrf || '', action: 'download', id };
-    const baseUrl  = `https://${host}`;
+    if (form && (form._token || form.csrf)) {
+      await sleep(1000);
 
-    const endpoints = [
-      `${baseUrl}/file/${id}/download`,
-      `${baseUrl}/dl/${id}`,
-      `${baseUrl}/download/${id}`,
-    ];
+      const postData = {
+        ...(form._token  ? { _token       : form._token }  : {}),
+        ...(form.csrf    ? { _token        : form.csrf }    : {}),
+        ...(form.action  ? { action        : form.action }  : { action: 'download' }),
+        ...(form.id      ? { id            : form.id }      : { id }),
+      };
 
-    for (const ep of endpoints) {
       try {
-        const r = await rawPost(ep, postBody, { referer: url, jar });
-        const servers = _parseDirectLinks(r.body);
-        if (servers.length > 0) return this._result(id, meta, servers);
-      } catch (_) {}
+        const r2 = await rawPost(url, postData, {
+          jar,
+          referer : url,
+          headers : {
+            'Accept'           : 'application/json, text/html, */*',
+            'X-Requested-With' : 'XMLHttpRequest',
+            'Origin'           : `https://${host}`,
+            'Sec-Fetch-Dest'   : 'empty',
+            'Sec-Fetch-Mode'   : 'cors',
+            'Sec-Fetch-Site'   : 'same-origin',
+          },
+          timeout: 15000,
+        });
+
+        const body = r2.body || '';
+
+        // JSON response
+        try {
+          const json = JSON.parse(body);
+          const dl   = json.url || json.link || json.download_url || json.direct_url;
+          if (dl && dl.startsWith('http')) {
+            const meta = _parseMeta(html1, id);
+            const svr  = _guessServer(dl);
+            return this._result(id, meta, [{
+              label   : `HubDrive → ${svr}`,
+              url     : dl,
+              server  : svr,
+              bypassed: true,
+              via     : 'hubdrive-post-json',
+            }], { host });
+          }
+        } catch (_) {}
+
+        // HTML response
+        const postLinks = _parseDownloadLinks(body);
+        if (postLinks.length > 0) {
+          const meta = _parseMeta(html1, id);
+          postLinks.sort((a, b) => _priority(a.server) - _priority(b.server));
+          return this._result(id, meta, postLinks, { host, via: 'hubdrive-post-html' });
+        }
+      } catch (e) {
+        console.warn('[hubdrive] POST failed:', e.message);
+      }
     }
 
-    throw new Error('HubDrive: koi bhi download link nahi mila');
-  }
-}
-
-// ── HubCloud chain bypass ────────────────────────────────────────────────
-async function _bypassHubCloud(url) {
-  const { rawGet: get, sleep: wait, globalJar } = require('../http');
-
-  // Normalize URL
-  let driveUrl = url;
-  if (!url.includes('/drive/') && !url.includes('/d/')) {
-    // hubcloud.blog/file/ID format bhi hota hai kuch baar
-    const match = url.match(/\/(?:file|drive|d)\/([a-zA-Z0-9_-]+)/);
-    if (match) driveUrl = `https://hubcloud.mov/drive/${match[1]}`;
-  }
-
-  const DRIVE_HOSTS = ['hubcloud.mov', 'hubcloud.cx', 'hubcloud.in', 'hubcloud.pw'];
-  let html1, url1;
-
-  for (const host of DRIVE_HOSTS) {
-    const id    = driveUrl.match(/\/(?:drive|d)\/([a-zA-Z0-9_-]+)/)?.[1];
-    if (!id) continue;
-    const tryUrl = `https://${host}/drive/${id}`;
-    try {
-      const r = await get(tryUrl, { referer: 'https://www.google.com/' });
-      if (r.status === 200 && r.body.length > 500) {
-        html1 = r.body; url1 = r.finalUrl; break;
+    // ── Stage 3: HubCloud chain (some hubdrive pages embed hubcloud) ──
+    const hcLink = html1.match(/href=["'](https?:\/\/hubcloud\.[a-z]+\/[^"']+)["']/i);
+    if (hcLink) {
+      console.log('[hubdrive] found hubcloud link, chaining...');
+      try {
+        const hc  = require('./hubcloud');
+        const res = await hc.bypass(hcLink[1]);
+        if (res && res.servers && res.servers.length > 0) {
+          const meta = _parseMeta(html1, id);
+          return this._result(id, meta, res.servers.map(s => ({
+            ...s,
+            via: `hubdrive→hubcloud`,
+          })), { host });
+        }
+      } catch (e) {
+        console.warn('[hubdrive] hubcloud chain failed:', e.message);
       }
-    } catch (_) {}
+    }
+
+    // ── Stage 4: Try alternate domain ────────────────────────────────
+    const ALT_HOSTS = [
+      'hubdrive.blog', 'hubdrive.lol', 'hubdrive.art',
+      'hubdrive.de',   'hubdrive.mom', 'hubdrive.hair',
+    ].filter(h => h !== host);
+
+    for (const altHost of ALT_HOSTS) {
+      // try /file/ and /d/ path prefixes
+      for (const prefix of ['file', 'd', 'drive']) {
+        try {
+          const altUrl = `https://${altHost}/${prefix}/${id}`;
+          const r = await rawGet(altUrl, {
+            jar,
+            referer : 'https://www.google.com/',
+            headers : { 'Accept': 'text/html,*/*' },
+            timeout : 10000,
+          });
+          if (r.status === 200 && r.body.length > 500) {
+            const altLinks = _parseDownloadLinks(r.body);
+            if (altLinks.length > 0) {
+              const meta = _parseMeta(r.body, id);
+              altLinks.sort((a, b) => _priority(a.server) - _priority(b.server));
+              return this._result(id, meta, altLinks, {
+                host     : altHost,
+                alt_url  : altUrl,
+                via      : 'hubdrive-alt-host',
+              });
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    // ── Fallback: return raw URL ──────────────────────────────────────
+    const meta = _parseMeta(html1, id);
+    return this._result(id, meta, [{
+      label   : 'HubDrive',
+      url,
+      server  : 'hubdrive',
+      bypassed: false,
+      via     : 'direct-fallback',
+    }], { host });
   }
-
-  if (!html1) throw new Error('HubCloud chain: page not found');
-
-  // Token extract
-  const tokenPatterns = [
-    /href=["'](https:\/\/gamerxyt\.com[^"']+)["']/i,
-    /var\s+url\s*=\s*["'](https?:\/\/[^"']*gamerxyt[^"']+)["']/,
-    /(https?:\/\/gamerxyt\.com\/[^\s"'<>]+)/i,
-  ];
-  let tokenUrl = null;
-  for (const p of tokenPatterns) {
-    const m = html1.match(p);
-    if (m) { tokenUrl = m[1]; break; }
-  }
-  if (!tokenUrl) throw new Error('HubCloud chain: token not found');
-
-  globalJar.set('xla', 's4t');
-  globalJar.set('xyt', '1');
-  await wait(2600);
-
-  const r2 = await get(tokenUrl, { referer: url1 });
-  return _parseHubCloudServers(r2.body);
 }
 
-function _parseHubCloudServers(html) {
+// ── Extract download links from HTML ─────────────────────────────────────
+
+function _parseDownloadLinks(html) {
   const links = [], seen = new Set();
   const push  = (label, url, server) => {
+    url = (url || '').trim().replace(/["'\s]+$/, '');
     if (!url || !url.startsWith('http') || seen.has(url)) return;
-    seen.add(url); links.push({ label, url, server });
-  };
-  let m;
-  const r2Re = /href=["'](https:\/\/[a-z0-9]+\.r2\.cloudflarestorage\.com\/[^"']+)["']/gi;
-  while ((m = r2Re.exec(html)) !== null) push('Direct Server', m[1], 'r2');
-  const gpdlRe = /href=["'](https:\/\/gpdl\.hubcloud[^"']+)["']/gi;
-  while ((m = gpdlRe.exec(html)) !== null) push('10Gbps Server', m[1], '10gbps');
-  const pxlJs = html.match(/var\s+pxl\s*=\s*["'](https?:\/\/pixeldrain[^"']+)["']/);
-  if (pxlJs) push('PixelDrain', pxlJs[1], 'pixeldrain');
-  const pxlRe = /href=["'](https?:\/\/pixeldrain[^"']+)["']/gi;
-  while ((m = pxlRe.exec(html)) !== null) push('PixelDrain', m[1], 'pixeldrain');
-  const ffRe = /href=["'](https:\/\/fuckingfast\.net\/[^"']+)["']/gi;
-  while ((m = ffRe.exec(html)) !== null) push('Buzz Server', m[1], 'buzz');
-  return links;
-}
-
-// ── GoFile chain bypass ──────────────────────────────────────────────────
-async function _bypassGoFile(url) {
-  const https = require('https');
-  const id    = url.match(/\/d\/([a-zA-Z0-9]+)/)?.[1];
-  if (!id) throw new Error('GoFile chain: ID not found');
-
-  // Get guest token
-  const tokenRaw = await new Promise((resolve, reject) => {
-    const req = https.request({
-      hostname: 'api.gofile.io', path: '/accounts', method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Content-Length': '2', 'Origin': 'https://gofile.io' },
-      timeout: 10000,
-    }, (res) => {
-      let raw = ''; res.on('data', c => raw += c); res.on('end', () => resolve(raw));
-    });
-    req.on('error', reject); req.write('{}'); req.end();
-  });
-
-  const tokenJson = JSON.parse(tokenRaw);
-  if (tokenJson.status !== 'ok') throw new Error('GoFile chain: token failed');
-  const token = tokenJson.data.token;
-
-  // Get content
-  const { rawGet } = require('../http');
-  const apiUrl = `https://api.gofile.io/contents/${id}?wt=4fd6sg89d7s6&cache=true&token=${token}`;
-  const r      = await rawGet(apiUrl, { referer: 'https://gofile.io/', headers: { 'Accept': 'application/json' } });
-  const json   = JSON.parse(r.body);
-
-  if (json.status !== 'ok') throw new Error(`GoFile chain: ${json.status}`);
-
-  const servers   = [];
-  const children  = json.data?.children ? Object.values(json.data.children) : [json.data];
-  for (const child of children) {
-    if (child.type !== 'file') continue;
-    const dlUrl = child.link || child.directLink;
-    if (dlUrl) servers.push({ label: child.name || 'GoFile CDN', url: dlUrl, server: 'gofile' });
-  }
-  return servers;
-}
-
-// ── MultiCloud chain bypass ──────────────────────────────────────────────
-async function _bypassMultiCloud(url, jar) {
-  const { rawGet } = require('../http');
-  const r = await rawGet(url, { referer: url, jar });
-  return _parseDirectLinks(r.body);
-}
-
-// ── Helpers ──────────────────────────────────────────────────────────────
-
-function _extractIntermediateLinks(html, currentHost) {
-  const links = [];
-  const seen  = new Set();
-
-  const push = (type, url, label) => {
-    if (!url || seen.has(url)) return;
     seen.add(url);
-    links.push({ type, url, label });
+    links.push({ label, url, server, bypassed: true, via: 'hubdrive' });
   };
 
-  // HubCloud links
-  const hcRe = /href=["'](https?:\/\/(?:hubcloud\.[a-z]+)\/(?:drive|d)\/[a-zA-Z0-9_-]+)["']/gi;
   let m;
-  while ((m = hcRe.exec(html)) !== null) push('hubcloud', m[1], 'HubCloud Server');
 
-  // hubcloud.blog ya similar domain with /file/
-  const hcBlogRe = /href=["'](https?:\/\/hubcloud[^"'\/]*\/file\/[a-zA-Z0-9_-]+)["']/gi;
-  while ((m = hcBlogRe.exec(html)) !== null) push('hubcloud', m[1], 'HubCloud Server');
+  // R2
+  const r2Re = /href=["'](https?:\/\/[^"']+\.r2\.cloudflarestorage\.com\/[^"']+)["']/gi;
+  while ((m = r2Re.exec(html)) !== null) push('Direct [R2]', m[1], 'r2');
 
-  // GoFile links
-  const gfRe = /href=["'](https?:\/\/gofile\.io\/d\/[a-zA-Z0-9]+)["']/gi;
-  while ((m = gfRe.exec(html)) !== null) push('gofile', m[1], 'GoFile Server');
-
-  // MultiCloudLinks
-  const mcRe = /href=["'](https?:\/\/[^"']*multicloudlinks[^"']+)["']/gi;
-  while ((m = mcRe.exec(html)) !== null) push('multicloud', m[1], 'MultiCloud Server');
+  const r2DevRe = /href=["'](https?:\/\/[^"']+\.r2\.dev\/[^"']+)["']/gi;
+  while ((m = r2DevRe.exec(html)) !== null) push('Cloud [R2]', m[1], 'r2');
 
   // Google Drive
   const gdRe = /href=["'](https?:\/\/drive\.google\.com\/[^"']+)["']/gi;
-  while ((m = gdRe.exec(html)) !== null) push('gdrive', m[1], 'Google Drive');
+  while ((m = gdRe.exec(html)) !== null) push('Google Drive', m[1], 'gdrive');
 
   // PixelDrain
   const pxRe = /href=["'](https?:\/\/pixeldrain[^"']+)["']/gi;
-  while ((m = pxRe.exec(html)) !== null) push('pixeldrain', m[1], 'PixelDrain');
+  while ((m = pxRe.exec(html)) !== null) push('PixelDrain', m[1], 'pixeldrain');
+
+  // GoFile
+  const gfRe = /href=["'](https?:\/\/gofile\.io\/d\/[^"']+)["']/gi;
+  while ((m = gfRe.exec(html)) !== null) push('GoFile', m[1], 'gofile');
 
   // Mega
   const mgRe = /href=["'](https?:\/\/mega\.nz\/[^"']+)["']/gi;
-  while ((m = mgRe.exec(html)) !== null) push('mega', m[1], 'Mega');
+  while ((m = mgRe.exec(html)) !== null) push('Mega', m[1], 'mega');
 
   // MediaFire
   const mfRe = /href=["'](https?:\/\/[^"']*mediafire[^"']+)["']/gi;
-  while ((m = mfRe.exec(html)) !== null) push('mediafire', m[1], 'MediaFire');
+  while ((m = mfRe.exec(html)) !== null) push('MediaFire', m[1], 'mediafire');
 
-  // R2 / S3 direct
-  const r2Re = /href=["'](https?:\/\/[^"']*\.r2\.cloudflarestorage[^"']+)["']/gi;
-  while ((m = r2Re.exec(html)) !== null) push('r2', m[1], 'Direct Server');
-
-  // FuckingFast
+  // FuckingFast / BuzzHeavier
   const ffRe = /href=["'](https?:\/\/fuckingfast\.net\/[^"']+)["']/gi;
-  while ((m = ffRe.exec(html)) !== null) push('buzz', m[1], 'Buzz Server');
+  while ((m = ffRe.exec(html)) !== null) push('FuckingFast', m[1], 'fuckingfast');
 
-  // TeraBox
-  const tbRe = /href=["'](https?:\/\/[^"']*terabox[^"']+)["']/gi;
-  while ((m = tbRe.exec(html)) !== null) push('terabox', m[1], 'TeraBox');
+  const bzRe = /href=["'](https?:\/\/[^"']*buzzheavier[^"']+)["']/gi;
+  while ((m = bzRe.exec(html)) !== null) push('BuzzHeavier', m[1], 'buzzheavier');
 
   // 1Fichier
   const ofRe = /href=["'](https?:\/\/1fichier\.com\/[^"']+)["']/gi;
-  while ((m = ofRe.exec(html)) !== null) push('1fichier', m[1], '1Fichier');
+  while ((m = ofRe.exec(html)) !== null) push('1Fichier', m[1], '1fichier');
+
+  // HubCloud link (chain candidate)
+  const hcRe = /href=["'](https?:\/\/hubcloud\.[a-z]+\/[^"']+)["']/gi;
+  while ((m = hcRe.exec(html)) !== null) push('HubCloud', m[1], 'hubcloud');
+
+  // Direct file extensions
+  const fileRe = /href=["'](https?:\/\/[^"']+\.(?:mkv|mp4|avi|zip|rar|7z)[^"']*)["']/gi;
+  while ((m = fileRe.exec(html)) !== null) push('Direct File', m[1], 'direct');
+
+  // JSON url fields
+  const jsonUrl = html.match(/"(?:url|download_url|link|direct_url)"\s*:\s*"(https?:\/\/[^"]+)"/gi);
+  if (jsonUrl) {
+    for (const jm of jsonUrl) {
+      const u = jm.match(/"(https?:\/\/[^"]+)"/)?.[1];
+      if (u) push('Direct', u, _guessServer(u));
+    }
+  }
 
   return links;
 }
 
-function _parseDirectLinks(html) {
-  const links = [], seen = new Set();
-  const push  = (label, url, server) => {
-    if (!url || !url.startsWith('http') || seen.has(url) || url.length < 25) return;
-    seen.add(url); links.push({ label, url, server });
-  };
-  let m;
-  const r2Re = /href=["'](https?:\/\/[^"']*\.r2\.cloudflarestorage[^"']+)["']/gi;
-  while ((m = r2Re.exec(html)) !== null) push('Direct Server', m[1], 'r2');
-  const gdRe = /href=["'](https?:\/\/drive\.google\.com\/[^"']+)["']/gi;
-  while ((m = gdRe.exec(html)) !== null) push('Google Drive', m[1], 'gdrive');
-  const pxRe = /href=["'](https?:\/\/pixeldrain[^"']+)["']/gi;
-  while ((m = pxRe.exec(html)) !== null) push('PixelDrain', m[1], 'pixeldrain');
-  const mgRe = /href=["'](https?:\/\/mega\.nz\/[^"']+)["']/gi;
-  while ((m = mgRe.exec(html)) !== null) push('Mega', m[1], 'mega');
-  const ffRe = /href=["'](https?:\/\/fuckingfast\.net\/[^"']+)["']/gi;
-  while ((m = ffRe.exec(html)) !== null) push('Buzz Server', m[1], 'buzz');
-  return links;
+// ── Form extractor ────────────────────────────────────────────────────────
+
+function _extractForm(html) {
+  const form = {};
+
+  // Laravel _token
+  const token = html.match(/<input[^>]+name=["']_token["'][^>]+value=["']([^"']+)["']/i)
+             || html.match(/<input[^>]+value=["']([^"']+)["'][^>]+name=["']_token["']/i);
+  if (token) form._token = token[1];
+
+  // csrf-token meta
+  const csrf = html.match(/<meta[^>]+name=["']csrf-token["'][^>]+content=["']([^"']+)["']/i);
+  if (csrf) form.csrf = csrf[1];
+
+  // action field
+  const action = html.match(/<input[^>]+name=["']action["'][^>]+value=["']([^"']+)["']/i);
+  if (action) form.action = action[1];
+
+  // id field
+  const id = html.match(/<input[^>]+name=["']id["'][^>]+value=["']([^"']+)["']/i)
+          || html.match(/<input[^>]+value=["']([^"']+)["'][^>]+name=["']id["']/i);
+  if (id) form.id = id[1];
+
+  return form;
 }
 
-function _parseMeta(html, fallbackId) {
-  const meta = {};
-  const h    = html.match(/<h[1-4][^>]*>([^<]{5,200}?)<\/h[1-4]>/i);
-  if (h) meta.filename = h[1].trim();
-  else   meta.filename = fallbackId;
-  const sz = html.match(/(\d+(?:\.\d+)?\s*(?:GB|MB|KB))/i);
-  if (sz) meta.size = sz[1];
+// ── Helpers ───────────────────────────────────────────────────────────────
+
+function _parseMeta(html, fallback) {
+  const meta  = { filename: fallback };
+  const title = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+  if (title) meta.title = title[1].trim();
+  const size  = html.match(/(\d+(?:\.\d+)?\s*(?:GB|MB|KB|TB))/i);
+  if (size)  meta.size  = size[1];
+  const name  = html.match(/(?:data-name|filename|file-name)=["']([^"']+)["']/i);
+  if (name)  meta.filename = name[1].trim();
   return meta;
 }
 
-function _extractCsrf(html) {
-  const m = html.match(/<meta[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)["']/i)
-         || html.match(/name=["']_token["'][^>]*value=["']([^"']+)["']/i);
-  return m ? m[1] : null;
+function _guessServer(url) {
+  const u = url.toLowerCase();
+  if (u.includes('r2.cloudflare') || u.includes('r2.dev')) return 'r2';
+  if (u.includes('drive.google'))  return 'gdrive';
+  if (u.includes('pixeldrain'))    return 'pixeldrain';
+  if (u.includes('gofile'))        return 'gofile';
+  if (u.includes('mega.nz'))       return 'mega';
+  if (u.includes('mediafire'))     return 'mediafire';
+  if (u.includes('fuckingfast'))   return 'fuckingfast';
+  if (u.includes('buzzheavier'))   return 'buzzheavier';
+  if (u.includes('1fichier'))      return '1fichier';
+  if (u.includes('hubcloud'))      return 'hubcloud';
+  return 'direct';
+}
+
+function _priority(server) {
+  const p = {
+    r2: 0, gdrive: 1,
+    pixeldrain: 2, gofile: 3,
+    mega: 4, mediafire: 5,
+    fuckingfast: 6, buzzheavier: 7,
+    '1fichier': 8, hubcloud: 9,
+    direct: 10,
+  };
+  return p[server] ?? 50;
 }
 
 module.exports = new HubDrive();
