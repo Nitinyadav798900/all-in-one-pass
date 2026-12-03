@@ -123,7 +123,7 @@ class HubDrive extends BaseSite {
         return this._result(id, meta, allServers);
       }
     }
-[03-12-2026 13:22] Abhishek Yadav: // ── Stage 4: Direct links page pe hi hain? ───────────────────────
+   // ── Stage 4: Direct links page pe hi hain? ───────────────────────
     const directServers = _parseDirectLinks(page.body);
     if (directServers.length > 0) {
       return this._result(id, meta, directServers);
@@ -303,7 +303,7 @@ function _extractIntermediateLinks(html, currentHost) {
   // Google Drive
   const gdRe = /href=["'](https?:\/\/drive\.google\.com\/[^"']+)["']/gi;
   while ((m = gdRe.exec(html)) !== null) push('gdrive', m[1], 'Google Drive');
-[03-12-2026 13:22] Abhishek Yadav: // PixelDrain
+  // PixelDrain
   const pxRe = /href=["'](https?:\/\/pixeldrain[^"']+)["']/gi;
   while ((m = pxRe.exec(html)) !== null) push('pixeldrain', m[1], 'PixelDrain');
 
