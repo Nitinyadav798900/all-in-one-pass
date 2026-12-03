@@ -8,7 +8,7 @@ class HubCloud extends BaseSite {
     super();
     this.name    = 'HubCloud';
     this.id      = 'hubcloud';
-    this.version = '2.0.1';
+    this.version = '2.0.2';
     this.domains = [
       'hubcloud.pw', 'hubcloud.cx', 'hubcloud.mov', 'hubcloud.ist', 'hubcloud.ink',
       'hubcloud.in', 'hubcloud.fans', 'hubcloud.club',
@@ -17,9 +17,13 @@ class HubCloud extends BaseSite {
 
   extract(url) {
     const u = new URL(url);
-    const match = u.pathname.match(/\/(?:drive|d|file)\/([a-zA-Z0-9_-]+)/);
+    const match = u.pathname.match(/\/(drive|d|file|video)\/([a-zA-Z0-9_-]+)/);
     if (!match) throw new Error('HubCloud: cannot extract file ID from URL');
-    return { id: match[1], host: u.hostname };
+    return {
+      pathType: match[1],
+      id: match[2],
+      host: u.hostname,
+    };
   }
 
   validate(html) {
@@ -30,39 +34,58 @@ class HubCloud extends BaseSite {
   }
 
   async bypass(url) {
-    const { id } = this.extract(url);
+    const { id, pathType, host: initialHost } = this.extract(url);
 
-    // Try all drive hosts
     let html1;
     let url1;
-    for (const host of this.domains) {
-      const driveUrl = `https://${host}/drive/${id}`;
-      try {
-        const r = await rawGet(driveUrl, { referer: 'https://www.google.com/' });
-        if (r.status === 200 && typeof r.body === 'string' && r.body.length > 500) {
-          html1 = r.body;
-          url1 = r.finalUrl || driveUrl;
-          break;
+
+    // Pehle original URL try karein (jaise /video/<id>, /file/<id>, /drive/<id>)
+    try {
+      const directRes = await rawGet(url, { referer: 'https://www.google.com/' });
+      if (directRes.status === 200 && typeof directRes.body === 'string' && directRes.body.length > 500) {
+        html1 = directRes.body;
+        url1 = directRes.finalUrl || url;
+      }
+    } catch (_) {}
+
+    // Zaroorat pade toh sabhi mirror hosts par same pathType aur /drive/ try karein
+    if (!html1) {
+      const candidateHosts = [initialHost, ...this.domains].filter(
+        (h, idx, arr) => h && arr.indexOf(h) === idx
+      );
+
+      for (const host of candidateHosts) {
+        const pathsToTry = pathType === 'drive'
+          ? [`/drive/${id}`]
+          : [`/${pathType}/${id}`, `/drive/${id}`];
+
+        for (const p of pathsToTry) {
+          const candidateUrl = `https://${host}${p}`;
+          try {
+            const r = await rawGet(candidateUrl, { referer: 'https://www.google.com/' });
+            if (r.status === 200 && typeof r.body === 'string' && r.body.length > 500) {
+              html1 = r.body;
+              url1 = r.finalUrl || candidateUrl;
+              break;
+            }
+          } catch (_) {}
         }
-      } catch (_) {}
+        if (html1) break;
+      }
     }
+
     if (!html1) throw new Error(`HubCloud: file not found (${id})`);
 
-    // Parse meta
     const meta = _parseMeta(html1);
 
-    // Extract token URL
     const tokenUrl = _extractToken(html1);
     if (!tokenUrl) throw new Error('HubCloud: token URL not found');
 
-    // Seed cookies
     globalJar.set('xla', 's4t');
     globalJar.set('xyt', '1');
 
-    // Wait for gamerxyt timer
     await sleep(2600);
 
-    // Hit token
     const r2 = await rawGet(tokenUrl, { referer: url1 });
     const body2 = typeof r2.body === 'string' ? r2.body : '';
     const servers = _parseServers(body2);
