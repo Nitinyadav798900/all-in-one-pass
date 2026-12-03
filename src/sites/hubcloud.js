@@ -26,9 +26,8 @@ class HubCloud extends BaseSite {
 
   validate(html) {
     return {
-      valid : html.includes('gamerxyt') || html.includes('download') ||
-              html.includes('r2.cloudflarestorage') || html.includes('pixeldrain'),
-      reason: 'Missing HubCloud page structure',
+      valid : html.includes('card-header')  html.includes('gamerxyt'),
+      reason: 'Missing expected HubCloud structure',
     };
   }
 
