@@ -21,6 +21,7 @@ const SITE_FILES = [
   'tamilmv.js',
   'desiremovies.js',
   'gyanigurus.js',
+  'linksddr.js',
 ];
 
 class SiteRegistry {
