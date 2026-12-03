@@ -22,6 +22,7 @@ const SITE_FILES = [
   'desiremovies.js',
   'gyanigurus.js',
   'linksddr.js',
+  'linkszilla.js',
 ];
 
 class SiteRegistry {
