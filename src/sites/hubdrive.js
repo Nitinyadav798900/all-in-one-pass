@@ -27,12 +27,14 @@ class HubDrive extends BaseSite {
     ];
   }
 
-  extract(url) {
-    const u     = new URL(url);
-    const match = u.pathname.match(/\/file\/([a-zA-Z0-9_-]+)/);
-    if (!match) throw new Error('HubDrive: file ID nahi mila');
-    return { id: match[1], host: u.hostname };
-  }
+  // hubdrive.js — extract() mein ye pattern update karo
+extract(url) {
+  const u = new URL(url);
+  // supports /file/ID, /d/ID, /drive/ID, /v/ID
+  const m = u.pathname.match(/\/(?:file|d|drive|v)\/([a-zA-Z0-9_-]+)/);
+  if (!m) throw new Error(`HubDrive: cannot extract ID from ${u.pathname}`);
+  return { id: m[1], host: u.hostname };
+}
 
   validate(html) {
     return {
