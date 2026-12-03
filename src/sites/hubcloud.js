@@ -1,4 +1,3 @@
-
 'use strict';
 
 const BaseSite = require('../site-base');
@@ -7,242 +6,140 @@ const { rawGet, sleep, globalJar } = require('../http');
 class HubCloud extends BaseSite {
   constructor() {
     super();
-
-    this.name = 'HubCloud';
-    this.id = 'hubcloud';
-    this.version = '2.1.0';
-
+    this.name    = 'HubCloud';
+    this.id      = 'hubcloud';
+    this.version = '2.0.1';
     this.domains = [
-      'hubcloud.pw',
-      'hubcloud.cx',
-      'hubcloud.mov',
-      'hubcloud.ist',
-      'hubcloud.ink',
-      'hubcloud.in',
-      'hubcloud.fans',
-      'hubcloud.club'
+      'hubcloud.pw', 'hubcloud.cx', 'hubcloud.mov', 'hubcloud.ist', 'hubcloud.ink',
+      'hubcloud.in', 'hubcloud.fans', 'hubcloud.club',
     ];
   }
 
-  
-extract(url) {
-  const u = new URL(url);
-
-  const match = u.pathname.match(
-    /^\/(?:drive|d|video)\/([a-zA-Z0-9_-]+)\/?$/i
-  );
-
-  if (!match) {
-    throw new Error(
-      'HubCloud: unsupported URL format. Expected /drive/ID, /d/ID or /video/ID'
-    );
+  extract(url) {
+    const u = new URL(url);
+    const match = u.pathname.match(/\/(?:drive|d|file)\/([a-zA-Z0-9_-]+)/);
+    if (!match) throw new Error('HubCloud: cannot extract file ID from URL');
+    return { id: match[1], host: u.hostname };
   }
 
-  return {
-    id: match[1],
-    host: u.hostname,
-    pathType: u.pathname.split('/')[1].toLowerCase()
-  };
-}
+  validate(html) {
+    return {
+      valid: typeof html === 'string' && (html.includes('card-header') || html.includes('gamerxyt')),
+      reason: 'Missing expected HubCloud structure',
+    };
+  }
 
   async bypass(url) {
-    const { id, host } = this.extract(url);
+    const { id } = this.extract(url);
 
-    let html1 = null;
-    let url1 = null;
-
-    // Try original host first, then other supported hosts.
-    const hosts = [
-      host,
-      ...this.domains.filter(h => h !== host)
-    ];
-
-    for (const domain of hosts) {
-      const driveUrl = `https://${domain}/drive/${id}`;
-
+    // Try all drive hosts
+    let html1;
+    let url1;
+    for (const host of this.domains) {
+      const driveUrl = `https://${host}/drive/${id}`;
       try {
-        const response = await rawGet(driveUrl, {
-          referer: 'https://www.google.com/'
-        });
-
-        if (
-          response.status === 200 &&
-          typeof response.body === 'string' &&
-          response.body.length > 500 &&
-          this.validate(response.body).valid
-        ) {
-          html1 = response.body;
-          url1 = response.finalUrl || driveUrl;
+        const r = await rawGet(driveUrl, { referer: 'https://www.google.com/' });
+        if (r.status === 200 && typeof r.body === 'string' && r.body.length > 500) {
+          html1 = r.body;
+          url1 = r.finalUrl || driveUrl;
           break;
         }
-      } catch (err) {
-        // Continue to the next supported host.
-      }
+      } catch (_) {}
     }
+    if (!html1) throw new Error(`HubCloud: file not found (${id})`);
 
-    if (!html1) {
-      throw new Error(`HubCloud: file not found (${id})`);
-    }
+    // Parse meta
+    const meta = _parseMeta(html1);
 
-    const meta = parseMeta(html1);
-    const tokenUrl = extractToken(html1, url1);
+    // Extract token URL
+    const tokenUrl = _extractToken(html1);
+    if (!tokenUrl) throw new Error('HubCloud: token URL not found');
 
-    if (!tokenUrl) {
-      throw new Error('HubCloud: token URL not found');
-    }
-
+    // Seed cookies
     globalJar.set('xla', 's4t');
     globalJar.set('xyt', '1');
 
+    // Wait for gamerxyt timer
     await sleep(2600);
 
-    const response = await rawGet(tokenUrl, {
-      referer: url1
-    });
+    // Hit token
+    const r2 = await rawGet(tokenUrl, { referer: url1 });
+    const body2 = typeof r2.body === 'string' ? r2.body : '';
+    const servers = _parseServers(body2);
 
-    const servers = parseServers(response.body);
-
-    if (!servers.length) {
-      throw new Error(
-        'HubCloud: no supported server links found'
-      );
+    if (servers.length === 0) {
+      console.error('[hubcloud] final url:', r2.finalUrl || tokenUrl);
+      console.error('[hubcloud] html snippet:', body2.slice(0, 1000));
+      throw new Error('HubCloud: no download links found — token expired');
     }
 
-    return this._result(id, meta, servers, {
-      final_page: response.finalUrl || tokenUrl
-    });
+    return this._result(id, meta, servers, { final_page: r2.finalUrl || tokenUrl });
   }
 }
 
-function decodeHTML(value) {
-  return String(value || '')
-    .replace(/&amp;/gi, '&')
-    .replace(/&#38;/g, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/g, "'");
+function _cleanUrl(rawUrl) {
+  return typeof rawUrl === 'string' ? rawUrl.replace(/&amp;/g, '&').trim() : '';
 }
 
-function parseMeta(html) {
+function _parseMeta(html) {
   const meta = {};
+  const fn = html.match(/<div[^>]*card-header[^>]*>\s*([^<\n]{3,200}?)\s*<\/div>/i);
+  if (fn) meta.filename = fn[1].trim();
 
-  const filename = html.match(
-    /<div[^>]*class=["'][^"']*card-header[^"']*["'][^>]*>\s*([^<\n]{3,200})/i
-  );
+  const sz = html.match(/File Size[\s\S]{1,80}?<i[^>]*>([\d.\s]+[KMGT]?B)<\/i>/i);
+  if (sz) meta.size = sz[1].trim();
 
-  if (filename) {
-    meta.filename = filename[1].trim();
-  }
+  const tp = html.match(/File Type[\s\S]{1,80}?<i[^>]*>([^<]+)<\/i>/i);
+  if (tp) meta.type = tp[1].trim();
 
-  const size = html.match(
-    /File Size[\s\S]{1,100}?<i[^>]*>([^<]+)<\/i>/i
-  );
-
-  if (size) meta.size = size[1].trim();
-
-  const type = html.match(
-    /File Type[\s\S]{1,100}?<i[^>]*>([^<]+)<\/i>/i
-  );
-
-  if (type) meta.type = type[1].trim();
-
-  const date = html.match(
-    /Share Date[\s\S]{1,100}?<i[^>]*>([^<]+)<\/i>/i
-  );
-
-  if (date) meta.date = date[1].trim();
+  const dt = html.match(/Share Date[\s\S]{1,80}?<i[^>]*>([^<]+)<\/i>/i);
+  if (dt) meta.date = dt[1].trim();
 
   return meta;
 }
 
-function extractToken(html, baseUrl) {
+function _extractToken(html) {
   const patterns = [
     /href=["'](https?:\/\/gamerxyt\.com[^"']+)["']/i,
-    /var\s+url\s*=\s*["'](https?:\/\/[^"']*gamerxyt[^"']*)["']/i,
-    /(https?:\/\/gamerxyt\.com\/[^\s"'<>]+)/i
+    /var\s+url\s*=\s*["'](https?:\/\/[^"']*gamerxyt[^"']+)["']/i,
+    /(https?:\/\/gamerxyt\.com\/[^\s"'<>]+)/i,
   ];
-
-  for (const pattern of patterns) {
-    const match = html.match(pattern);
-
-    if (match) {
-      try {
-        return new URL(
-          decodeHTML(match[1]),
-          baseUrl
-        ).href;
-      } catch (_) {}
-    }
+  for (const p of patterns) {
+    const m = html.match(p);
+    if (m) return _cleanUrl(m[1]);
   }
-
   return null;
 }
 
-function parseServers(html) {
+function _parseServers(html) {
   const links = [];
   const seen = new Set();
 
-  const push = (label, value, server) => {
-    if (!value) return;
-
-    let url;
-
-    try {
-      url = decodeHTML(value).trim();
-      const parsed = new URL(url);
-
-      if (!['http:', 'https:'].includes(parsed.protocol)) {
-        return;
-      }
-    } catch (_) {
-      return;
-    }
-
-    if (seen.has(url)) return;
-
+  const push = (label, rawUrl, server) => {
+    const url = _cleanUrl(rawUrl);
+    if (!url || !url.startsWith('http') || seen.has(url)) return;
     seen.add(url);
     links.push({ label, url, server });
   };
 
   const patterns = [
-    {
-      regex: /href=["'](https:\/\/[a-z0-9.-]+\.r2\.cloudflarestorage\.com\/[^"']+)["']/gi,
-      label: 'Direct Server',
-      server: 'r2'
-    },
-    {
-      regex: /href=["'](https:\/\/gpdl\.hubcloud[^"']+)["']/gi,
-      label: '10Gbps Server',
-      server: '10gbps'
-    },
-    {
-      regex: /href=["'](https?:\/\/pixeldrain[^"']+)["']/gi,
-      label: 'PixelDrain Server',
-      server: 'pixeldrain'
-    },
-    {
-      regex: /href=["'](https:\/\/fuckingfast\.net\/[^"']+)["']/gi,
-      label: 'Buzz Server',
-      server: 'buzz'
-    },
-    {
-      regex: /href=["'](https:\/\/hubcloud\.[a-z]+\/tg\/go[^"']+)["']/gi,
-      label: 'Telegram',
-      server: 'telegram'
-    },
-    {
-      regex: /href=["'](https:\/\/hbplay[^"']+)["']/gi,
-      label: 'Watch Online',
-      server: 'stream'
-    }
+    { label: 'Direct Server', server: 'r2', re: /href=["'](https:\/\/[a-z0-9]+\.r2\.cloudflarestorage\.com\/[^"']+)["']/gi },
+    { label: '10Gbps Server', server: '10gbps', re: /href=["'](https:\/\/gpdl\.hubcloud[^"']+)["']/gi },
+    { label: 'PixelDrain Server', server: 'pixeldrain', re: /href=["'](https?:\/\/pixeldrain[^"']+)["']/gi },
+    { label: 'Buzz Server', server: 'buzz', re: /href=["'](https:\/\/fuckingfast\.net\/[^"']+)["']/gi },
+    { label: 'Telegram', server: 'telegram', re: /href=["'](https:\/\/hubcloud\.[a-z]+\/tg\/go[^"']+)["']/gi },
+    { label: 'Watch Online', server: 'stream', re: /href=["'](https?:\/\/hbplay[^"']+)["']/gi },
   ];
 
-  for (const item of patterns) {
-    let match;
-
-    while ((match = item.regex.exec(html)) !== null) {
-      push(item.label, match[1], item.server);
+  for (const { label, server, re } of patterns) {
+    let m;
+    while ((m = re.exec(html)) !== null) {
+      push(label, m[1], server);
     }
   }
+
+  const pxlJs = html.match(/var\s+pxl\s*=\s*["'](https?:\/\/pixeldrain[^"']+)["']/i);
+  if (pxlJs) push('PixelDrain Server', pxlJs[1], 'pixeldrain');
 
   return links;
 }
