@@ -23,6 +23,7 @@ const SITE_FILES = [
   'gyanigurus.js',
   'linksddr.js',
   'linkszilla.js',
+  'mvlink.js',
 ];
 
 class SiteRegistry {
