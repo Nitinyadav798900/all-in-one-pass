@@ -8,7 +8,7 @@ class MVLink extends BaseSite {
     super();
     this.name    = 'MVLink';
     this.id      = 'mvlink';
-    this.version = '2.0.0';
+    this.version = '2.1.0';
     this.domains = [
       'mvlink.blog', 'mvlink.in', 'mvlink.lol',
       'mvlink.top',  'mvlink.art',
@@ -51,14 +51,14 @@ class MVLink extends BaseSite {
     if (page.status === 403) throw new Error('MVLink: 403 blocked');
     if (page.status >= 400) throw new Error(`MVLink: HTTP ${page.status}`);
 
-    const html1 = page.body || '';
+    let html1 = page.body || '';
 
     // ── Extract hshare link ───────────────────────────────────────────
     const hsMatch = html1.match(/href=["'](https?:\/\/hshare\.[a-z]+\/\?id=([^"']+))["']/i)
                  || html1.match(/(https?:\/\/hshare\.[a-z]+\/\?id=([^"'\s<>]+))/i);
 
     if (!hsMatch) {
-      console.error('[mvlink] html snippet:', html1.slice(0, 2000));
+      console.error('[mvlink] html snippet:', html1.slice(0, 1500));
       throw new Error('MVLink: hshare link not found');
     }
 
@@ -128,6 +128,9 @@ class MVLink extends BaseSite {
 
     console.log(`[mvlink] signed URL: ${signedUrl}`);
 
+    // free early
+    html1 = null;
+
     // ── Stage 3: GET hshare signed/dl page ───────────────────────────
     await sleep(600);
 
@@ -146,15 +149,14 @@ class MVLink extends BaseSite {
 
     if (dlPage.status >= 400) throw new Error(`MVLink: hshare dl page HTTP ${dlPage.status}`);
 
-    const html2 = dlPage.body || '';
+    let html2 = dlPage.body || '';
     console.log(`[mvlink] dl page length: ${html2.length}`);
 
     // ── Stage 4: Extract links from dl page ──────────────────────────
     let servers = _extractDlLinks(html2, signedUrl);
 
     // Also fetch hshare f.php page for GDShine/HPage links
-    const fPageMatch = html2.match(/href=["'](https?:\/\/hshare\.[a-z]+\/f\.php[^"']+)["']/i)
-                    || html1.match(/href=["'](https?:\/\/hshare\.[a-z]+\/f\.php[^"']+)["']/i);
+    const fPageMatch = html2.match(/href=["'](https?:\/\/hshare\.[a-z]+\/f\.php[^"']+)["']/i);
 
     if (fPageMatch) {
       try {
@@ -168,12 +170,20 @@ class MVLink extends BaseSite {
         const fLinks = _extractDlLinks(fPage.body || '', fPageMatch[1]);
         const fSeen  = new Set(servers.map(s => s.url));
         for (const l of fLinks) {
-          if (!fSeen.has(l.url)) { fSeen.add(l.url); servers.push(l); }
+          if (!fSeen.has(l.url)) {
+            fSeen.add(l.url);
+            servers.push(l);
+          }
         }
+        // free
+        fPage.body = null;
       } catch (e) {
         console.warn(`[mvlink] f.php fetch failed: ${e.message}`);
       }
     }
+
+    // free dl page as soon as extraction is done
+    html2 = null;
 
     // ── Stage 4.5: Resolve hcloud links → workers.dev ────────────────
     const expandedServers = [];
@@ -194,12 +204,14 @@ class MVLink extends BaseSite {
     }
     servers = expandedServers;
 
-    // ── Stage 5: Resolve workers.dev → actual CDN ────────────────────
+    // ── Stage 5: Resolve workers.dev → actual CDN (memory-safe) ──────
     const finalServers = [];
     const seen         = new Set();
+    let workersResolved = 0;
+    const MAX_WORKERS_RESOLVE = 3;   // hard limit – prevents OOM
 
     for (const link of servers) {
-      if (link.server === 'workers') {
+      if (link.server === 'workers' && workersResolved < MAX_WORKERS_RESOLVE) {
         try {
           const resolved = await _resolveWorkers(link.url, signedUrl, jar);
           if (resolved && !seen.has(resolved.url)) {
@@ -209,7 +221,8 @@ class MVLink extends BaseSite {
               label: link.label,
               via  : link.via || 'mvlink→hshare→workers',
             });
-            await sleep(150);
+            workersResolved++;
+            await sleep(120);
             continue;
           }
         } catch (e) {
@@ -217,6 +230,7 @@ class MVLink extends BaseSite {
         }
       }
 
+      // non-workers or already-resolved workers → just keep the original link
       if (!seen.has(link.url)) {
         seen.add(link.url);
         finalServers.push(link);
@@ -224,14 +238,14 @@ class MVLink extends BaseSite {
     }
 
     if (finalServers.length === 0 && servers.length === 0) {
-      console.error('[mvlink] dl page snippet:', html2.slice(0, 3000));
       throw new Error('MVLink: no download links found');
     }
 
     const result = finalServers.length > 0 ? finalServers : servers;
     result.sort((a, b) => _priority(a.server) - _priority(b.server));
 
-    const meta = _parseMeta(html1, html2, id);
+    // we no longer have html1/html2, so pass empty strings to meta parser
+    const meta = _parseMeta('', '', id);
 
     return this._result(id, meta, result, {
       source_url : url,
@@ -245,7 +259,6 @@ class MVLink extends BaseSite {
 // ── Resolve hcloud.ink/redirect.php → workers.dev page ───────────────────
 
 async function _resolveHcloud(url, referer, jar) {
-  // Step 1: decode base64 from ?url= param
   const urlParam = new URL(url).searchParams.get('url');
   if (!urlParam) throw new Error('hcloud: no url param');
 
@@ -258,8 +271,6 @@ async function _resolveHcloud(url, referer, jar) {
 
   console.log(`[hcloud] decoded URL: ${decodedUrl.slice(0, 100)}`);
 
-  // Step 2: parse inner url param if double-encoded
-  // decodedUrl = https://hcloud.ink/direct/index.php?url=DOUBLE_BASE64&redirectid=...
   let innerUrl = null;
   try {
     const parsed   = new URL(decodedUrl);
@@ -270,7 +281,6 @@ async function _resolveHcloud(url, referer, jar) {
     }
   } catch (_) {}
 
-  // Step 3: GET hcloud direct page
   await sleep(400);
 
   const page = await rawGet(decodedUrl, {
@@ -288,12 +298,11 @@ async function _resolveHcloud(url, referer, jar) {
 
   if (page.status >= 400) throw new Error(`hcloud: HTTP ${page.status}`);
 
-  const html     = page.body || '';
+  let html     = page.body || '';
   const finalUrl = page.finalUrl || decodedUrl;
 
   console.log(`[hcloud] page length: ${html.length}`);
 
-  // Step 4: Extract links
   const links = [], seen = new Set();
   let m;
 
@@ -306,25 +315,24 @@ async function _resolveHcloud(url, referer, jar) {
     links.push({ label, url: u, server, bypassed: false, via: 'mvlink→hcloud', ...extra });
   };
 
-  // workers.dev Server 1/2/3/4 — with id="download-btnN"
+  // workers.dev with id
   const wkIdRe = /href=["'](https?:\/\/[^"']*\.workers\.dev\/[^"']+)["'][^>]*id=["']download-btn(\d+)["']/gi;
   while ((m = wkIdRe.exec(html)) !== null) {
     push(`Server ${m[2]}`, m[1], 'workers', { resumable: true });
   }
 
-  // workers.dev id before href
   const wkIdRe2 = /id=["']download-btn(\d+)["'][^>]*href=["'](https?:\/\/[^"']*\.workers\.dev\/[^"']+)["']/gi;
   while ((m = wkIdRe2.exec(html)) !== null) {
     push(`Server ${m[1]}`, m[2], 'workers', { resumable: true });
   }
 
-  // class="button" workers.dev
+  // class="button"
   const wkBtnRe = /href=["'](https?:\/\/[^"']*\.workers\.dev\/[^"']+)["'][^>]*class=["'][^"']*button[^"']*["']/gi;
   while ((m = wkBtnRe.exec(html)) !== null) {
-    push(`Workers CDN`, m[1], 'workers', { resumable: true });
+    push('Workers CDN', m[1], 'workers', { resumable: true });
   }
 
-  // brute force any workers.dev URL
+  // brute force
   const wkBrute = /(https?:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev\/\?[^"'\s<>]+)/gi;
   while ((m = wkBrute.exec(html)) !== null) {
     push(`Workers ${links.length + 1}`, m[1], 'workers', { resumable: true });
@@ -340,18 +348,17 @@ async function _resolveHcloud(url, referer, jar) {
   const gsRe = /href=["'](https?:\/\/gdshine\.[a-z]+\/[^"']+)["']/gi;
   while ((m = gsRe.exec(html)) !== null) push('GDShine', m[1], 'gdshine');
 
-  // Direct file links
+  // Direct files
   const fileRe = /href=["'](https?:\/\/[^"']+\.(?:mkv|mp4|avi|zip|rar|7z)[^"']*)["']/gi;
   while ((m = fileRe.exec(html)) !== null) {
     push('Direct File', m[1], 'direct', { bypassed: true });
   }
 
-  // Page redirected to workers directly
   if (finalUrl.includes('.workers.dev') && !seen.has(finalUrl)) {
     push('Workers CDN', finalUrl, 'workers', { bypassed: true, resumable: true });
   }
 
-  // Fallback: meta refresh or JS redirect
+  // fallback redirects
   if (links.length === 0) {
     const metaRedir = html.match(/<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^;]+;\s*url=([^"']+)["']/i);
     if (metaRedir) push('Redirect', metaRedir[1].trim(), _guessServer(metaRedir[1]));
@@ -364,87 +371,116 @@ async function _resolveHcloud(url, referer, jar) {
     }
   }
 
+  // free the big HTML as soon as extraction is finished
+  html = null;
+
   console.log(`[hcloud] found ${links.length} links`);
   links.forEach(l => console.log(`  → [${l.server}] ${l.url.slice(0, 80)}`));
 
   return links;
 }
 
-// ── Resolve workers.dev → actual CDN ─────────────────────────────────────
+// ── Resolve workers.dev → actual CDN (HEAD-first, memory safe) ───────────
 
 async function _resolveWorkers(workersUrl, referer, jar) {
   try {
-    const r = await rawGet(workersUrl, {
-      jar,
-      referer,
-      headers : {
-        'Accept'          : '*/*',
-        'Accept-Language' : 'en-US,en;q=0.9',
-        'Sec-Fetch-Dest'  : 'empty',
-        'Sec-Fetch-Mode'  : 'cors',
-        'Sec-Fetch-Site'  : 'cross-site',
-      },
-      timeout    : 20000,
-      maxRedirects: 10,
-    });
+    let r;
+
+    // 1. Try HEAD first – zero body
+    try {
+      r = await rawGet(workersUrl, {
+        jar,
+        referer,
+        method: 'HEAD',
+        headers: {
+          'Accept': '*/*',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        timeout: 12000,
+        maxRedirects: 8,
+      });
+    } catch (_) {
+      // some workers reject HEAD → fall back to GET
+      r = await rawGet(workersUrl, {
+        jar,
+        referer,
+        headers: { 'Accept': '*/*' },
+        timeout: 12000,
+        maxRedirects: 8,
+      });
+    }
 
     const finalUrl = r.finalUrl || workersUrl;
-    const body     = r.body || '';
+    const ct = (r.headers?.get?.('content-type') || '').toLowerCase();
+    const cd = (r.headers?.get?.('content-disposition') || '').toLowerCase();
+    const cl = parseInt(r.headers?.get?.('content-length') || '0', 10);
 
-    // Redirected to actual CDN
-    if (finalUrl !== workersUrl && finalUrl.startsWith('http') &&
-        !finalUrl.includes('.workers.dev')) {
+    // Hard safety: anything > 5 MB → just return the URL, never keep body
+    if (cl > 5 * 1024 * 1024) {
       return {
-        url      : finalUrl,
-        server   : _guessServer(finalUrl),
-        bypassed : true,
+        url: finalUrl,
+        server: _guessServer(finalUrl),
+        bypassed: true,
         resumable: true,
+        size: cl,
       };
     }
 
-    // Check response headers
-    const cd = r.headers?.get?.('content-disposition') || '';
-    const cl = r.headers?.get?.('content-length') || '';
-    const ct = r.headers?.get?.('content-type') || '';
+    // Redirected away from workers
+    if (finalUrl !== workersUrl && !finalUrl.includes('.workers.dev')) {
+      return {
+        url: finalUrl,
+        server: _guessServer(finalUrl),
+        bypassed: true,
+        resumable: true,
+        size: cl || undefined,
+      };
+    }
 
+    // Looks like a real file
     if (ct.includes('video') || ct.includes('octet-stream') || cd.includes('attachment')) {
       return {
-        url      : workersUrl,
-        server   : 'workers',
-        bypassed : true,
+        url: workersUrl,
+        server: 'workers',
+        bypassed: true,
         resumable: true,
-        size     : cl ? parseInt(cl) : undefined,
+        size: cl || undefined,
       };
     }
 
-    // Meta refresh in body
-    const metaRedir = body.match(/<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^;]+;\s*url=([^"']+)["']/i);
-    if (metaRedir) {
-      return {
-        url      : metaRedir[1].trim(),
-        server   : _guessServer(metaRedir[1]),
-        bypassed : true,
-        resumable: true,
-      };
+    // Only peek body if it is tiny
+    const body = r.body || '';
+    if (body.length > 0 && body.length < 8000) {
+      const metaRedir = body.match(
+        /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^;]+;\s*url=([^"']+)["']/i
+      );
+      if (metaRedir) {
+        return {
+          url: metaRedir[1].trim(),
+          server: _guessServer(metaRedir[1]),
+          bypassed: true,
+          resumable: true,
+        };
+      }
     }
 
-    // Workers IS the download endpoint
+    // Default – workers itself is the endpoint
     return {
-      url      : workersUrl,
-      server   : 'workers',
-      bypassed : true,
+      url: workersUrl,
+      server: 'workers',
+      bypassed: true,
       resumable: true,
     };
   } catch (e) {
     return {
-      url     : workersUrl,
-      server  : 'workers',
+      url: workersUrl,
+      server: 'workers',
       bypassed: false,
     };
   }
 }
 
-// ── Extract links from hshare dl/f.php pages ─────────────────────────────
+// ── Extract links from hshare dl / f.php pages ───────────────────────────
 
 function _extractDlLinks(html, referer) {
   const links = [], seen = new Set();
@@ -461,7 +497,6 @@ function _extractDlLinks(html, referer) {
 
   let m;
 
-  // workers.dev with download-btn id
   const wkIdRe = /href=["'](https?:\/\/[^"']*\.workers\.dev\/[^"']+)["'][^>]*id=["']download-btn(\d+)["']/gi;
   while ((m = wkIdRe.exec(html)) !== null) {
     push(`Server ${m[2]}`, m[1], 'workers', { resumable: true });
@@ -472,33 +507,27 @@ function _extractDlLinks(html, referer) {
     push(`Server ${m[1]}`, m[2], 'workers', { resumable: true });
   }
 
-  // class="button" workers
   const wkBtnRe = /href=["'](https?:\/\/[^"']*\.workers\.dev\/[^"']+)["'][^>]*class=["'][^"']*button[^"']*["']/gi;
   while ((m = wkBtnRe.exec(html)) !== null) {
     push('Workers CDN', m[1], 'workers', { resumable: true });
   }
 
-  // brute workers.dev
   const wkBrute = /(https?:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev\/\?[^"'\s<>]+)/gi;
   while ((m = wkBrute.exec(html)) !== null) {
     push(`Workers ${links.length + 1}`, m[1], 'workers', { resumable: true });
   }
 
-  // GDShine
   const gsRe = /href=["'](https?:\/\/gdshine\.[a-z]+\/[^"']+)["']/gi;
   while ((m = gsRe.exec(html)) !== null) push('GDShine', m[1], 'gdshine');
 
-  // hcloud redirect
   const hpRe = /href=["'](https?:\/\/hcloud\.ink\/redirect[^"']+)["']/gi;
   while ((m = hpRe.exec(html)) !== null) push('HPage', m[1], 'hcloud');
 
-  // R2
   const r2Re = /href=["'](https?:\/\/[^"']+\.r2\.(?:dev|cloudflarestorage\.com)\/[^"']+)["']/gi;
   while ((m = r2Re.exec(html)) !== null) {
     push('Direct [R2]', m[1], 'r2', { bypassed: true, resumable: true });
   }
 
-  // Direct file
   const fileRe = /href=["'](https?:\/\/[^"']+\.(?:mkv|mp4|avi|zip|rar|7z)[^"']*)["']/gi;
   while ((m = fileRe.exec(html)) !== null) {
     push('Direct File', m[1], 'direct', { bypassed: true });
@@ -507,7 +536,7 @@ function _extractDlLinks(html, referer) {
   return links;
 }
 
-// ── URL-safe base64 encode (mirrors hindshare JS) ─────────────────────────
+// ── URL-safe base64 encode ────────────────────────────────────────────────
 
 function _urlSafeBase64Encode(str) {
   const utf8 = encodeURIComponent(str).replace(
@@ -523,19 +552,23 @@ function _urlSafeBase64Encode(str) {
 function _parseMeta(html1, html2, fallback) {
   const meta = { filename: fallback };
 
-  const t1 = html1.match(/<title[^>]*>([^<]+)<\/title>/i);
-  if (t1) meta.title = t1[1].trim();
+  if (html1) {
+    const t1 = html1.match(/<title[^>]*>([^<]+)<\/title>/i);
+    if (t1) meta.title = t1[1].trim();
+  }
 
-  const fn = html2.match(/(?:File\s*Name|Name)\s*:\s*<\/?\w*>?\s*([^\n<"']{5,200})/i)
-          || html2.match(/<h2[^>]*>(?:File\s*Name\s*:?\s*)?([^<]{5,200})<\/h2>/i)
-          || html2.match(/>\s*Name:\s*([^<]{5,200})\s*</i);
-  if (fn) meta.filename = fn[1].replace(/<[^>]+>/g, '').trim();
+  if (html2) {
+    const fn = html2.match(/(?:File\s*Name|Name)\s*:\s*<\/?\w*>?\s*([^\n<"']{5,200})/i)
+            || html2.match(/<h2[^>]*>(?:File\s*Name\s*:?\s*)?([^<]{5,200})<\/h2>/i)
+            || html2.match(/>\s*Name:\s*([^<]{5,200})\s*</i);
+    if (fn) meta.filename = fn[1].replace(/<[^>]+>/g, '').trim();
 
-  const sz = html2.match(/Size[^:]*:\s*([0-9.]+ (?:MB|GB|KB|TB))/i);
-  if (sz) meta.size = sz[1];
+    const sz = html2.match(/Size[^:]*:\s*([0-9.]+ (?:MB|GB|KB|TB))/i);
+    if (sz) meta.size = sz[1];
 
-  const ty = html2.match(/Type\s*:\s*<\/?\w*>?\s*([^\n<"']{3,60})/i);
-  if (ty) meta.type = ty[1].replace(/<[^>]+>/g, '').trim();
+    const ty = html2.match(/Type\s*:\s*<\/?\w*>?\s*([^\n<"']{3,60})/i);
+    if (ty) meta.type = ty[1].replace(/<[^>]+>/g, '').trim();
+  }
 
   return meta;
 }
