@@ -24,6 +24,7 @@ const SITE_FILES = [
   'linksddr.js',
   'linkszilla.js',
   'mvlink.js',
+  'savefiles.js',
 ];
 
 class SiteRegistry {
