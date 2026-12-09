@@ -10,7 +10,7 @@ class DesireMovies extends BaseSite {
     this.id      = 'desiremovies';
     this.version = '2.0.0';
     this.domains = [
-      '1desiremovies.blog', 'desiremovies.soy',
+      '1desiremovies.blog', 'desiremovies.soy', '1desiremovies.biz',
       'desiremovies.gratis', 'desiremovies.my',
     ];
   }
