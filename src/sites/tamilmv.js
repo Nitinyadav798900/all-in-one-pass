@@ -10,7 +10,7 @@ class TamilMV extends BaseSite {
     this.id      = 'tamilmv';
     this.version = '1.1.0';
     this.domains = [
-      '1tamilmv.money', '1tamilmv.com', '1tamilmv.lol', '1tamilmv.fr',
+      '1tamilmv.money', '1tamilmv.com', '1tamilmv.lol', '1tamilmv.fr', '1tamilmv.de',
       '1tamilmv.app',   '1tamilmv.cx',  '1tamilmv.ws',
       '1tamilmv.rent',  '1tamilmv.wiki','1tamilmv.ceo',
       '1tamilmv.lc',    '1tamilmv.ee',  '1tamilmv.pro',
