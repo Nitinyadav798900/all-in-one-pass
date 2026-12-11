@@ -25,6 +25,7 @@ const SITE_FILES = [
   'linkszilla.js',
   'mvlink.js',
   'savefiles.js',
+  'terabox.js',
 ];
 
 class SiteRegistry {
