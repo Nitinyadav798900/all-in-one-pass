@@ -13,6 +13,7 @@ class MobileJSR extends BaseSite {
       'mobilejsr.best',
       'mobilejsr.com',
       'mobilejsr.in',
+      'mobilejsr.click',
     ];
   }
 
