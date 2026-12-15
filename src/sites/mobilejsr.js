@@ -10,7 +10,7 @@ class MobileJSR extends BaseSite {
     this.id      = 'mobilejsr';
     this.version = '2.0.0';
     this.domains = [
-      'mobilejsr.best',
+      'mobilejsr.best', 'mobilejsr.me',
       'mobilejsr.com',
       'mobilejsr.in',
       'mobilejsr.click',
