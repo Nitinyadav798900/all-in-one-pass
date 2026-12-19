@@ -1,19 +1,17 @@
 'use strict';
 
 /**
- * YouTube plugin — clean, no-login
- * Drop into: src/sites/youtube.js (full overwrite)
- *
- * - json: true on every rawPost
- * - syntax clean (no broken new Error`...`)
- * - clients that work without cookies / login
+ * YouTube plugin — no-login forced
+ * Strategy:
+ *   1. GET watch page → extract ytInitialPlayerResponse (works without login for most)
+ *   2. If that fails / LOGIN_REQUIRED → try ANDROID / ANDROID_VR / IOS innertube
+ *   3. Never require cookies
  */
 
 const BaseSite = require('../site-base');
-const { rawPost } = require('../http');
+const { rawGet, rawPost } = require('../http');
 
 const KEY_ANDROID = 'AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w';
-const KEY_WEB     = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
 
 const CLIENTS = [
   {
@@ -44,14 +42,6 @@ const CLIENTS = [
     ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5 like Mac OS X)',
     bodyExtra: {},
   },
-  {
-    name: 'WEB',
-    version: '2.20260708.00.00',
-    key: KEY_WEB,
-    clientNameHeader: '1',
-    ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    bodyExtra: {},
-  },
 ];
 
 class YouTube extends BaseSite {
@@ -59,7 +49,7 @@ class YouTube extends BaseSite {
     super();
     this.name    = 'YouTube';
     this.id      = 'youtube';
-    this.version = '1.2.1';
+    this.version = '1.3.0';
     this.domains = [
       'youtube.com',
       'www.youtube.com',
@@ -94,29 +84,48 @@ class YouTube extends BaseSite {
   async bypass(url) {
     const { id } = this.extract(url);
 
-    let lastErr = null;
     let player = null;
-    let usedClient = null;
+    let usedClient = 'page';
+    let lastErr = null;
 
-    for (const c of CLIENTS) {
-      try {
-        player = await this._player(id, c);
-        if (_hasFormats(player)) {
-          usedClient = c.name;
-          break;
-        }
+    // ── 1. page scrape (no login) ──────────────────────────────────────
+    try {
+      player = await this._fromPage(id);
+      if (!_hasFormats(player)) {
         const status = player?.playabilityStatus?.status;
-        const reason = player?.playabilityStatus?.reason
-                    || player?.playabilityStatus?.messages?.[0]
-                    || 'no formats';
-        lastErr = new Error('YouTube [' + c.name + ']: ' + (status || 'FAIL') + ' — ' + reason);
-      } catch (e) {
-        lastErr = e;
+        const reason = player?.playabilityStatus?.reason || 'no formats';
+        lastErr = new Error('YouTube [page]: ' + (status || 'FAIL') + ' — ' + reason);
+        player = null;
+      }
+    } catch (e) {
+      lastErr = e;
+      player = null;
+    }
+
+    // ── 2. innertube clients (still no cookies) ────────────────────────
+    if (!_hasFormats(player)) {
+      for (const c of CLIENTS) {
+        try {
+          player = await this._player(id, c);
+          if (_hasFormats(player)) {
+            usedClient = c.name;
+            break;
+          }
+          const status = player?.playabilityStatus?.status;
+          const reason = player?.playabilityStatus?.reason
+                      || player?.playabilityStatus?.messages?.[0]
+                      || 'no formats';
+          lastErr = new Error('YouTube [' + c.name + ']: ' + (status || 'FAIL') + ' — ' + reason);
+          player = null;
+        } catch (e) {
+          lastErr = e;
+          player = null;
+        }
       }
     }
 
     if (!_hasFormats(player)) {
-      throw lastErr || new Error('YouTube: all clients failed');
+      throw lastErr || new Error('YouTube: all methods failed (bot check / region / private)');
     }
 
     const meta = {
@@ -135,10 +144,67 @@ class YouTube extends BaseSite {
     }
 
     return this._result(id, meta, servers, {
-      note: 'High qualities (esp 4K) are usually adaptive video-only. Merge with best audio via ffmpeg.',
+      note: 'High qualities (esp 4K) usually adaptive video-only. Merge with best audio via ffmpeg.',
     });
   }
 
+  // ── page scrape ──────────────────────────────────────────────────────
+  async _fromPage(videoId) {
+    const watchUrl = 'https://www.youtube.com/watch?v=' + videoId + '&hl=en&gl=US&has_verified=1&bpctr=9999999999';
+
+    const r = await rawGet(watchUrl, {
+      headers: {
+        'User-Agent'      : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language' : 'en-US,en;q=0.9',
+        'Accept'          : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      },
+      timeout: 15000,
+    });
+
+    if (r.status >= 400) {
+      throw new Error('YouTube [page]: HTTP ' + r.status);
+    }
+
+    const html = r.body || '';
+
+    // primary: ytInitialPlayerResponse
+    let m = html.match(/ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;/s)
+         || html.match(/ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;\s*(?:var\s+|window\.|<\/script>)/s);
+
+    // fallback: embedded in ytcfg or other
+    if (!m) {
+      m = html.match(/"playerResponse"\s*:\s*(\{.+?\})\s*[,}]/s);
+    }
+
+    if (!m) {
+      // last try: look for playabilityStatus inside any big json blob
+      if (html.includes('LOGIN_REQUIRED') || html.includes('Sign in to confirm')) {
+        throw new Error('YouTube [page]: LOGIN_REQUIRED — Sign in to confirm you’re not a bot');
+      }
+      throw new Error('YouTube [page]: ytInitialPlayerResponse not found');
+    }
+
+    try {
+      return JSON.parse(m[1]);
+    } catch (e) {
+      // sometimes the match is truncated — try a more careful extract
+      const start = html.indexOf('ytInitialPlayerResponse');
+      if (start === -1) throw new Error('YouTube [page]: parse failed');
+      const jsonStart = html.indexOf('{', start);
+      let depth = 0;
+      let end = jsonStart;
+      for (let i = jsonStart; i < html.length && i < jsonStart + 2_000_000; i++) {
+        if (html[i] === '{') depth++;
+        else if (html[i] === '}') {
+          depth--;
+          if (depth === 0) { end = i + 1; break; }
+        }
+      }
+      return JSON.parse(html.slice(jsonStart, end));
+    }
+  }
+
+  // ── innertube ────────────────────────────────────────────────────────
   async _player(videoId, client) {
     const body = {
       context: {
@@ -173,15 +239,11 @@ class YouTube extends BaseSite {
     });
 
     if (r.status >= 400) {
-      const snippet = (r.body || '').slice(0, 320).replace(/\s+/g, ' ');
+      const snippet = (r.body || '').slice(0, 280).replace(/\s+/g, ' ');
       throw new Error('YouTube [' + client.name + ']: player HTTP ' + r.status + ' — ' + snippet);
     }
 
-    try {
-      return JSON.parse(r.body);
-    } catch (e) {
-      throw new Error('YouTube [' + client.name + ']: invalid player JSON');
-    }
+    return JSON.parse(r.body);
   }
 }
 
