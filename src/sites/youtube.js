@@ -1,13 +1,12 @@
 'use strict';
 
 /**
- * YouTube plugin — hard fixed
- * Root cause of previous 400:
- *   rawPost defaults to form-urlencoded (json:false).
- *   Nested {context:{...}} becomes query params → YouTube returns
- *   "Unknown name \"context\": Cannot bind query parameter"
+ * YouTube plugin — clean, no-login
+ * Drop into: src/sites/youtube.js (full overwrite)
  *
- * Fix: every rawPost call now passes { json: true }
+ * - json: true on every rawPost
+ * - syntax clean (no broken new Error`...`)
+ * - clients that work without cookies / login
  */
 
 const BaseSite = require('../site-base');
@@ -60,7 +59,7 @@ class YouTube extends BaseSite {
     super();
     this.name    = 'YouTube';
     this.id      = 'youtube';
-    this.version = '1.2.0';
+    this.version = '1.2.1';
     this.domains = [
       'youtube.com',
       'www.youtube.com',
@@ -110,7 +109,7 @@ class YouTube extends BaseSite {
         const reason = player?.playabilityStatus?.reason
                     || player?.playabilityStatus?.messages?.[0]
                     || 'no formats';
-        lastErr = new Error(`YouTube [${c.name}]: ${status || 'FAIL'} — ${reason}`);
+        lastErr = new Error('YouTube [' + c.name + ']: ' + (status || 'FAIL') + ' — ' + reason);
       } catch (e) {
         lastErr = e;
       }
@@ -157,17 +156,16 @@ class YouTube extends BaseSite {
       racyCheckOk  : true,
     };
 
-    const endpoint = `https://www.youtube.com/youtubei/v1/player?key=${client.key}&prettyPrint=false`;
+    const endpoint = 'https://www.youtube.com/youtubei/v1/player?key=' + client.key + '&prettyPrint=false';
 
-    // CRITICAL: json: true  →  Content-Type application/json + JSON.stringify(body)
     const r = await rawPost(endpoint, body, {
-      json: true,                    // <—— this was missing
+      json: true,
       headers: {
         'User-Agent'               : client.ua,
         'X-Youtube-Client-Name'    : client.clientNameHeader,
         'X-Youtube-Client-Version' : client.version,
         'Origin'                   : 'https://www.youtube.com',
-        'Referer'                  : `https://www.youtube.com/watch?v=${videoId}`,
+        'Referer'                  : 'https://www.youtube.com/watch?v=' + videoId,
         'Accept'                   : 'application/json',
         'Accept-Language'          : 'en-US,en;q=0.9',
       },
@@ -176,18 +174,16 @@ class YouTube extends BaseSite {
 
     if (r.status >= 400) {
       const snippet = (r.body || '').slice(0, 320).replace(/\s+/g, ' ');
-      throw new Error(`YouTube [${client.name}]: player HTTP ${r.status} — ${snippet}`);
+      throw new Error('YouTube [' + client.name + ']: player HTTP ' + r.status + ' — ' + snippet);
     }
 
     try {
       return JSON.parse(r.body);
-    } catch {
-      throw new Error(`YouTube [${client.name}]: invalid player JSON`);
+    } catch (e) {
+      throw new Error('YouTube [' + client.name + ']: invalid player JSON');
     }
   }
 }
-
-// ── helpers ──────────────────────────────────────────────────────────────
 
 function _hasFormats(player) {
   const sd = player?.streamingData;
@@ -197,8 +193,8 @@ function _hasFormats(player) {
 }
 
 function _itagLabel(height, fps, mime) {
-  const h = height ? `${height}p` : 'audio';
-  const f = fps && fps > 30 ? `${Math.round(fps)}fps` : '';
+  const h = height ? height + 'p' : 'audio';
+  const f = fps && fps > 30 ? Math.round(fps) + 'fps' : '';
   const m = (mime || '').includes('webm') ? 'webm'
           : (mime || '').includes('mp4')  ? 'mp4' : '';
   return [h, f, m].filter(Boolean).join(' · ');
@@ -207,19 +203,21 @@ function _itagLabel(height, fps, mime) {
 function _buildServers(player) {
   const sd = player.streamingData || {};
   const all = [
-    ...(sd.formats || []).map(f => ({ ...f, kind: 'progressive' })),
-    ...(sd.adaptiveFormats || []).map(f => ({ ...f, kind: 'adaptive' })),
+    ...(sd.formats || []).map(function (f) { return Object.assign({}, f, { kind: 'progressive' }); }),
+    ...(sd.adaptiveFormats || []).map(function (f) { return Object.assign({}, f, { kind: 'adaptive' }); }),
   ];
 
   const servers = [];
   const seen = new Set();
 
-  all.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+  all.sort(function (a, b) {
+    return (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0);
+  });
 
   for (const f of all) {
     const url = f.url || null;
     if (!url || seen.has(url)) continue;
-    if (f.signatureCipher || f.cipher) continue; // pure path only
+    if (f.signatureCipher || f.cipher) continue;
 
     seen.add(url);
 
@@ -232,25 +230,25 @@ function _buildServers(player) {
 
     let label, server;
     if (hasVideo && hasAudio) {
-      label  = `${height || '?'}p progressive`;
+      label  = (height || '?') + 'p progressive';
       server = 'progressive';
     } else if (hasVideo) {
       label  = _itagLabel(height, f.fps, mime);
       server = height >= 2160 ? '4k' : height >= 1440 ? '2k' : height >= 1080 ? '1080p' : 'video';
     } else {
-      label  = `audio · ${Math.round((f.bitrate || 0) / 1000)}kbps`;
+      label  = 'audio · ' + Math.round((f.bitrate || 0) / 1000) + 'kbps';
       server = 'audio';
     }
 
     const size = f.contentLength ? _fmtSize(+f.contentLength) : null;
 
     servers.push({
-      label  : size ? `${label} · ${size}` : label,
-      url,
-      server,
+      label  : size ? label + ' · ' + size : label,
+      url    : url,
+      server : server,
       height : height || null,
       itag   : f.itag,
-      mime,
+      mime   : mime,
       bitrate: f.bitrate || null,
       fps    : f.fps || null,
     });
@@ -264,7 +262,7 @@ function _fmtSize(bytes) {
   const u = ['B', 'KB', 'MB', 'GB'];
   let i = 0, n = bytes;
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-  return `${n.toFixed(1)} ${u[i]}`;
+  return n.toFixed(1) + ' ' + u[i];
 }
 
 module.exports = new YouTube();
