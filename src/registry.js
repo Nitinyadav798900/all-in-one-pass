@@ -26,6 +26,7 @@ const SITE_FILES = [
   'mvlink.js',
   'savefiles.js',
   'terabox.js',
+  'youtube.js',
 ];
 
 class SiteRegistry {
