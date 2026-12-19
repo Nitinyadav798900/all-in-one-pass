@@ -1,22 +1,18 @@
 'use strict';
 
 /**
- * YouTube plugin — fixed for 400s (Dec 2026)
- * Drop into: src/sites/youtube.js  (overwrite previous)
+ * YouTube plugin — hard fixed
+ * Root cause of previous 400:
+ *   rawPost defaults to form-urlencoded (json:false).
+ *   Nested {context:{...}} becomes query params → YouTube returns
+ *   "Unknown name \"context\": Cannot bind query parameter"
  *
- * Changes:
- * - ANDROID clientVersion → 21.26.364 (yt-dlp current)
- * - ANDROID key + proper UA
- * - Multi-client waterfall: ANDROID → ANDROID_VR → IOS → WEB
- * - Live /live/ ID extraction
- * - Better error surface (returns body snippet on 400)
- * - Skip signatureCipher formats (pure path)
+ * Fix: every rawPost call now passes { json: true }
  */
 
 const BaseSite = require('../site-base');
 const { rawPost } = require('../http');
 
-// public keys (do not rotate often)
 const KEY_ANDROID = 'AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w';
 const KEY_WEB     = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
 
@@ -64,7 +60,7 @@ class YouTube extends BaseSite {
     super();
     this.name    = 'YouTube';
     this.id      = 'youtube';
-    this.version = '1.1.0';
+    this.version = '1.2.0';
     this.domains = [
       'youtube.com',
       'www.youtube.com',
@@ -81,7 +77,6 @@ class YouTube extends BaseSite {
     if (u.hostname === 'youtu.be') {
       id = u.pathname.slice(1).split(/[?/]/)[0];
     } else {
-      // /watch?v=ID  |  /live/ID  |  /embed/ID  |  /shorts/ID  |  /v/ID
       id = u.searchParams.get('v')
         || u.pathname.match(/\/(?:embed|shorts|live|v)\/([A-Za-z0-9_-]{11})/)?.[1]
         || null;
@@ -111,10 +106,11 @@ class YouTube extends BaseSite {
           usedClient = c.name;
           break;
         }
-        // playability fail
         const status = player?.playabilityStatus?.status;
-        const reason = player?.playabilityStatus?.reason || player?.playabilityStatus?.messages?.[0];
-        lastErr = new Error(`YouTube [${c.name}]: ${status || 'no formats'} — ${reason || 'empty'}`);
+        const reason = player?.playabilityStatus?.reason
+                    || player?.playabilityStatus?.messages?.[0]
+                    || 'no formats';
+        lastErr = new Error(`YouTube [${c.name}]: ${status || 'FAIL'} — ${reason}`);
       } catch (e) {
         lastErr = e;
       }
@@ -130,7 +126,7 @@ class YouTube extends BaseSite {
       duration : Number(player.videoDetails?.lengthSeconds) || 0,
       author   : player.videoDetails?.author || '',
       thumb    : player.videoDetails?.thumbnail?.thumbnails?.slice(-1)?.[0]?.url || null,
-      isLive   : !!player.videoDetails?.isLiveContent || !!player.videoDetails?.isLive,
+      isLive   : !!(player.videoDetails?.isLiveContent || player.videoDetails?.isLive),
       client   : usedClient,
     };
 
@@ -163,9 +159,10 @@ class YouTube extends BaseSite {
 
     const endpoint = `https://www.youtube.com/youtubei/v1/player?key=${client.key}&prettyPrint=false`;
 
+    // CRITICAL: json: true  →  Content-Type application/json + JSON.stringify(body)
     const r = await rawPost(endpoint, body, {
+      json: true,                    // <—— this was missing
       headers: {
-        'Content-Type'             : 'application/json',
         'User-Agent'               : client.ua,
         'X-Youtube-Client-Name'    : client.clientNameHeader,
         'X-Youtube-Client-Version' : client.version,
@@ -178,7 +175,7 @@ class YouTube extends BaseSite {
     });
 
     if (r.status >= 400) {
-      const snippet = (r.body || '').slice(0, 280).replace(/\s+/g, ' ');
+      const snippet = (r.body || '').slice(0, 320).replace(/\s+/g, ' ');
       throw new Error(`YouTube [${client.name}]: player HTTP ${r.status} — ${snippet}`);
     }
 
@@ -220,10 +217,9 @@ function _buildServers(player) {
   all.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
 
   for (const f of all) {
-    // pure path: only accept ready url, skip ciphered
     const url = f.url || null;
     if (!url || seen.has(url)) continue;
-    if (f.signatureCipher || f.cipher) continue;
+    if (f.signatureCipher || f.cipher) continue; // pure path only
 
     seen.add(url);
 
