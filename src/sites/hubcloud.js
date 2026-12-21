@@ -10,7 +10,7 @@ class HubCloud extends BaseSite {
     this.id      = 'hubcloud';
     this.version = '2.1.0';
     this.domains = [
-      'hubcloud.pw', 'hubcloud.cx', 'hubcloud.mov', 'hubcloud.ist', 'hubcloud.ink',
+      'hubcloud.pw', 'hubcloud.cx', 'hubcloud.mov', 'hubcloud.ist', 'hubcloud.ink', 'hubcloud.foo',
       'hubcloud.in', 'hubcloud.fans', 'hubcloud.club',
     ];
   }
