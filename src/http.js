@@ -21,33 +21,31 @@ const HTTP_AGENT = new http.Agent({
 });
 
 const UA_POOL = [
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0',
 ];
 
 const SEC_CH_MAP = {
-  'Edg/158' : '"Chromium";v="158", "Not.A/Brand";v="24", "Microsoft Edge";v="158"',
+  'Edg/158'   : '"Chromium";v="158", "Not.A/Brand";v="24", "Microsoft Edge";v="158"',
   'Chrome/124': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
   'Chrome/123': '"Chromium";v="123", "Google Chrome";v="123", "Not-A.Brand";v="8"',
 };
+
+/** Hard cap: never buffer more than this into memory (5 MB) */
+const MAX_BODY_BYTES = 5 * 1024 * 1024;
 
 function pickUA() {
   return UA_POOL[Math.floor(Math.random() * UA_POOL.length)];
 }
 
 function buildHeaders(ua, referer, extraHeaders = {}) {
-  // detect browser + version
   let secCH = SEC_CH_MAP['Chrome/124'];
   for (const [key, val] of Object.entries(SEC_CH_MAP)) {
     if (ua.includes(key)) { secCH = val; break; }
   }
   const plat = ua.includes('Macintosh') ? '"macOS"' : ua.includes('X11') ? '"Linux"' : '"Windows"';
-
-  // Sec-Fetch-Site: depends on referer vs request host
-  // default 'none' for direct navigation (no referer / google referer)
-  // 'same-origin' when referer matches the request host -- set per-call via extraHeaders
 
   const base = {
     'User-Agent'               : ua,
@@ -62,17 +60,16 @@ function buildHeaders(ua, referer, extraHeaders = {}) {
     'Sec-CH-UA-Platform'       : plat,
     'Sec-Fetch-Dest'           : 'document',
     'Sec-Fetch-Mode'           : 'navigate',
-    'Sec-Fetch-Site'           : 'none',   // ← fix: was missing, '?1' was Sec-Fetch-User
+    'Sec-Fetch-Site'           : 'none',
     'Sec-Fetch-User'           : '?1',
     'Priority'                 : 'u=0, i',
   };
 
   if (referer && !referer.includes('google.com')) {
     base['Referer']        = referer;
-    base['Sec-Fetch-Site'] = 'same-origin'; // override when referer is set
+    base['Sec-Fetch-Site'] = 'same-origin';
   }
 
-  // extraHeaders override everything -- caller knows best
   return { ...base, ...extraHeaders };
 }
 
@@ -105,19 +102,37 @@ function isBlocked(url) {
   return BLOCKED.some(d => url.includes(d));
 }
 
+/**
+ * rawGet(url, opts)
+ *
+ * opts:
+ *   maxRedirects     default 8
+ *   followRedirects  default true — set false to stop at first 3xx (return Location)
+ *   method           'GET' | 'HEAD'  (HEAD = no body)
+ *   timeout          ms
+ *   headers          extra headers (override)
+ *   jar              CookieJar
+ *   ua               User-Agent string
+ *   referer
+ *   maxBodyBytes     default MAX_BODY_BYTES — reject / skip if larger
+ */
 function rawGet(url, opts = {}) {
   return new Promise((resolve, reject) => {
     const {
-      maxRedirects = 8,
-      timeout      = 15000,
-      headers      : extraHeaders = {},
-      jar          = globalJar,
-      ua           = pickUA(),
-      referer      : initReferer,
+      maxRedirects     = 8,
+      followRedirects  = true,
+      method           = 'GET',
+      timeout          = 15000,
+      headers          : extraHeaders = {},
+      jar              = globalJar,
+      ua               = pickUA(),
+      referer          : initReferer,
+      maxBodyBytes     = MAX_BODY_BYTES,
     } = opts;
 
     let hops           = maxRedirects;
     let currentReferer = initReferer || null;
+    const upperMethod  = String(method || 'GET').toUpperCase();
 
     function doReq(cur) {
       if (isBlocked(cur)) return reject(new Error(`Blocked: ${cur}`));
@@ -130,56 +145,139 @@ function rawGet(url, opts = {}) {
       const lib     = isHttps ? https : http;
       const agent   = isHttps ? HTTPS_AGENT : HTTP_AGENT;
 
-      // build headers fresh each hop -- referer updates on each redirect
       const hdrs = {
         ...buildHeaders(ua, currentReferer, extraHeaders),
-        'Cookie': jar.header(),
+        Cookie: jar.header(),
       };
+
+      // HEAD must not send body-related expectations oddly; Accept */* is fine
+      if (upperMethod === 'HEAD') {
+        hdrs['Accept'] = '*/*';
+      }
 
       const req = lib.request({
         hostname: parsed.hostname,
         port    : parsed.port || (isHttps ? 443 : 80),
         path    : parsed.pathname + parsed.search,
-        method  : 'GET',
+        method  : upperMethod,
         agent,
         timeout,
         headers : hdrs,
       }, (res) => {
-        // ingest cookies on every hop
         const sc = res.headers['set-cookie'];
         if (sc) jar.ingest(sc);
 
-        // handle redirects
         const loc = res.headers['location'];
-        if ([301, 302, 303, 307, 308].includes(res.statusCode) && loc) {
-          if (hops-- <= 0) return reject(new Error('Too many redirects'));
+        const isRedirect = [301, 302, 303, 307, 308].includes(res.statusCode) && loc;
+
+        // ── Manual / no-follow: return Location, do NOT download body ──
+        if (isRedirect && !followRedirects) {
+          res.resume(); // drain
           const next = loc.startsWith('http') ? loc : new URL(loc, cur).href;
-          if (isBlocked(next)) return reject(new Error(`Blocked redirect: ${next}`));
+          return resolve({
+            body    : '',
+            finalUrl: cur,
+            status  : res.statusCode,
+            headers : res.headers,
+            location: next,
+          });
+        }
+
+        // ── Follow redirects ───────────────────────────────────────────
+        if (isRedirect) {
+          if (hops-- <= 0) {
+            res.resume();
+            return reject(new Error('Too many redirects'));
+          }
+          const next = loc.startsWith('http') ? loc : new URL(loc, cur).href;
+          if (isBlocked(next)) {
+            res.resume();
+            return reject(new Error(`Blocked redirect: ${next}`));
+          }
           res.resume();
-          currentReferer = cur;   // ← update referer to current page on each hop
+          currentReferer = cur;
           return doReq(next);
         }
 
-        // decompress body
+        // ── HEAD: no body ──────────────────────────────────────────────
+        if (upperMethod === 'HEAD') {
+          res.resume();
+          return resolve({
+            body    : '',
+            finalUrl: cur,
+            status  : res.statusCode,
+            headers : res.headers,
+          });
+        }
+
+        // ── Guard: huge Content-Length (e.g. direct file CDN) ──────────
+        const cl = parseInt(res.headers['content-length'] || '0', 10);
+        if (cl > maxBodyBytes) {
+          res.resume(); // discard
+          return resolve({
+            body    : '',
+            finalUrl: cur,
+            status  : res.statusCode,
+            headers : res.headers,
+            skipped : true,
+            reason  : `body too large (${cl} bytes)`,
+          });
+        }
+
+        // ── Decompress + buffer with size cap ──────────────────────────
         const chunks = [];
+        let total    = 0;
         let stream   = res;
         const enc    = (res.headers['content-encoding'] || '').toLowerCase();
-        if      (enc === 'gzip')    stream = res.pipe(zlib.createGunzip());
-        else if (enc === 'br')      stream = res.pipe(zlib.createBrotliDecompress());
-        else if (enc === 'deflate') stream = res.pipe(zlib.createInflate());
+        try {
+          if      (enc === 'gzip')    stream = res.pipe(zlib.createGunzip());
+          else if (enc === 'br')      stream = res.pipe(zlib.createBrotliDecompress());
+          else if (enc === 'deflate') stream = res.pipe(zlib.createInflate());
+        } catch (e) {
+          res.resume();
+          return reject(e);
+        }
 
-        stream.on('data',  c => chunks.push(c));
-        stream.on('error', reject);
-        stream.on('end',   () => resolve({
-          body    : Buffer.concat(chunks).toString('utf8'),
-          finalUrl: cur,          // ← signed URL after all redirects
-          status  : res.statusCode,
-          headers : res.headers,
-        }));
+        let aborted = false;
+        stream.on('data', (c) => {
+          total += c.length;
+          if (total > maxBodyBytes) {
+            if (!aborted) {
+              aborted = true;
+              stream.destroy();
+              req.destroy();
+              resolve({
+                body    : '',
+                finalUrl: cur,
+                status  : res.statusCode,
+                headers : res.headers,
+                skipped : true,
+                reason  : `body exceeded ${maxBodyBytes} bytes while streaming`,
+              });
+            }
+            return;
+          }
+          chunks.push(c);
+        });
+        stream.on('error', (err) => {
+          if (!aborted) reject(err);
+        });
+        stream.on('end', () => {
+          if (aborted) return;
+          resolve({
+            body    : Buffer.concat(chunks).toString('utf8'),
+            finalUrl: cur,
+            status  : res.statusCode,
+            headers : res.headers,
+          });
+        });
       });
 
-      req.on('error',   reject);
-      req.on('timeout', () => { req.destroy(); reject(new Error(`Timeout: ${cur}`)); });
+      req.on('error', reject);
+      req.on('timeout', () => {
+        req.destroy();
+        reject(new Error(`Timeout: ${cur}`));
+      });
       req.end();
     }
 
@@ -198,7 +296,10 @@ function rawPost(url, body, opts = {}) {
       referer : initReferer,
     } = opts;
 
-    const parsed  = new URL(url);
+    let parsed;
+    try { parsed = new URL(url); }
+    catch (e) { return reject(new Error(`Bad URL: ${url}`)); }
+
     const isHttps = parsed.protocol === 'https:';
     const lib     = isHttps ? https : http;
     const agent   = isHttps ? HTTPS_AGENT : HTTP_AGENT;
@@ -209,7 +310,7 @@ function rawPost(url, body, opts = {}) {
       ...buildHeaders(ua, initReferer, extraHeaders),
       'Content-Type'  : ct,
       'Content-Length': Buffer.byteLength(data),
-      'Cookie'        : jar.header(),
+      Cookie         : jar.header(),
     };
 
     const req = lib.request({
@@ -232,24 +333,44 @@ function rawPost(url, body, opts = {}) {
       }
 
       const chunks = [];
+      let total    = 0;
       let stream   = res;
       const enc    = (res.headers['content-encoding'] || '').toLowerCase();
       if      (enc === 'gzip')    stream = res.pipe(zlib.createGunzip());
       else if (enc === 'br')      stream = res.pipe(zlib.createBrotliDecompress());
       else if (enc === 'deflate') stream = res.pipe(zlib.createInflate());
 
-      stream.on('data',  c => chunks.push(c));
-      stream.on('error', reject);
-      stream.on('end',   () => resolve({
-        body    : Buffer.concat(chunks).toString('utf8'),
-        finalUrl: url,
-        status  : res.statusCode,
-        headers : res.headers,
-      }));
+      let aborted = false;
+      stream.on('data', (c) => {
+        total += c.length;
+        if (total > MAX_BODY_BYTES) {
+          if (!aborted) {
+            aborted = true;
+            stream.destroy();
+            req.destroy();
+            resolve({ body: '', finalUrl: url, status: res.statusCode, headers: res.headers, skipped: true });
+          }
+          return;
+        }
+        chunks.push(c);
+      });
+      stream.on('error', (err) => { if (!aborted) reject(err); });
+      stream.on('end', () => {
+        if (aborted) return;
+        resolve({
+          body    : Buffer.concat(chunks).toString('utf8'),
+          finalUrl: url,
+          status  : res.statusCode,
+          headers : res.headers,
+        });
+      });
     });
 
-    req.on('error',   reject);
-    req.on('timeout', () => { req.destroy(); reject(new Error(`Timeout POST: ${url}`)); });
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error(`Timeout POST: ${url}`));
+    });
     req.write(data);
     req.end();
   });
@@ -257,4 +378,6 @@ function rawPost(url, body, opts = {}) {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-module.exports = { rawGet, rawPost, sleep, globalJar, CookieJar, pickUA, isBlocked };
+module.exports = {
+  rawGet, rawPost, sleep, globalJar, CookieJar, pickUA, isBlocked,
+};
