@@ -8,7 +8,7 @@ class MediaFire extends BaseSite {
     super();
     this.name    = 'MediaFire';
     this.id      = 'mediafire';
-    this.version = '1.1.0';
+    this.version = '2.0.0'; // forceful 403/CF bypass
     this.domains = [
       'mediafire.com',
       'www.mediafire.com',
@@ -18,106 +18,149 @@ class MediaFire extends BaseSite {
 
   extract(url) {
     const u = new URL(url);
-
-    // /file/QUICKKEY/filename/file
-    // /file/QUICKKEY/
-    // /?/QUICKKEY
-    // /download/QUICKKEY/...
     let key =
       u.pathname.match(/\/file\/([a-z0-9]+)(?:\/|$)/i)?.[1] ||
       u.pathname.match(/\/download\/([a-z0-9]+)/i)?.[1] ||
       u.searchParams.get('qkey') ||
-      u.searchParams.get('quickkey') ||
-      (u.pathname === '/' && u.hash ? u.hash.slice(1) : null);
+      u.searchParams.get('quickkey');
 
-    // short form: mediafire.com/?abcdefg
     if (!key && u.search && /^[a-z0-9]+$/i.test(u.search.slice(1))) {
       key = u.search.slice(1);
     }
-
     if (!key) throw new Error('MediaFire: cannot extract quick key from URL');
-    return { key, host: u.hostname.replace(/^m\./, 'www.') };
+    return { key, host: 'www.mediafire.com' };
   }
 
   validate(html) {
     return {
-      valid : html.includes('downloadButton') ||
+      valid : /download\d+\.mediafire\.com/i.test(html) ||
+              html.includes('downloadButton') ||
               html.includes('popsok') ||
-              html.includes('download') ||
-              /download\d+\.mediafire\.com/i.test(html),
+              html.includes('Download'),
       reason: 'Missing MediaFire download structure',
     };
   }
 
   async bypass(url) {
-    const { key, host } = this.extract(url);
-    const jar = new CookieJar();
-
-    // Normalise to the standard file page
+    const { key } = this.extract(url);
     const pageUrl = `https://www.mediafire.com/file/${key}/file`;
+    const jar     = new CookieJar();
 
-    const page = await rawGet(pageUrl, {
-      jar,
-      referer: 'https://www.google.com/',
-      headers: {
-        'Accept'                   : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language'          : 'en-US,en;q=0.9',
-        'Upgrade-Insecure-Requests': '1',
-        'Sec-Fetch-Dest'           : 'document',
-        'Sec-Fetch-Mode'           : 'navigate',
-        'Sec-Fetch-Site'           : 'none',
-        'Sec-Fetch-User'           : '?1',
-      },
-      timeout: 20000,
-      followRedirects: true,
-    });
-
-    if (page.status === 404) throw new Error(`MediaFire: file not found (${key})`);
-    if (page.status >= 400) throw new Error(`MediaFire: HTTP ${page.status}`);
-
-    const html = page.body || '';
-
-    // ── Primary: #downloadButton or a.popsok ───────────────────────────
-    let direct =
-      _attr(html, /id=["']downloadButton["'][^>]*href=["']([^"']+)["']/i) ||
-      _attr(html, /href=["']([^"']+)["'][^>]*id=["']downloadButton["']/i) ||
-      _attr(html, /class=["'][^"']*popsok[^"']*["'][^>]*href=["']([^"']+)["']/i) ||
-      _attr(html, /href=["']([^"']+)["'][^>]*class=["'][^"']*popsok[^"']*["']/i) ||
-      _attr(html, /aria-label=["']Download file["'][^>]*href=["']([^"']+)["']/i) ||
-      _attr(html, /href=["']([^"']+)["'][^>]*aria-label=["']Download file["']/i);
-
-    // ── Fallback: any downloadN.mediafire.com link ─────────────────────
-    if (!direct) {
-      const m = html.match(/(https?:\/\/download\d+\.mediafire\.com\/[^\s"'<>]+)/i);
-      if (m) direct = m[1].replace(/&amp;/g, '&');
+    // ── 1) Metadata via public API (no CF) ────────────────────────────
+    let meta = { filename: key };
+    try {
+      const api = await rawGet(
+        `https://www.mediafire.com/api/1.5/file/get_info.php?quick_key=${key}&response_format=json`,
+        {
+          jar,
+          headers: { Accept: 'application/json' },
+          timeout: 10000,
+        }
+      );
+      const json = JSON.parse(api.body || '{}');
+      const info = json?.response?.file_info;
+      if (info) {
+        meta = {
+          filename : info.filename || key,
+          size     : info.size ? _fmtSize(+info.size) : undefined,
+          size_bytes: info.size ? +info.size : undefined,
+          hash     : info.hash || undefined,
+          filetype : info.filetype || undefined,
+          mimetype : info.mimetype || undefined,
+          created  : info.created || info.created_utc || undefined,
+        };
+      }
+    } catch (e) {
+      console.warn('[mediafire] api get_info:', e.message);
     }
 
-    // ── Last resort: try /file/KEY/file?download=1 redirect ────────────
+    // ── 2) Try normal page fetch ──────────────────────────────────────
+    let html = '';
+    let direct = null;
+
+    try {
+      const page = await rawGet(pageUrl, {
+        jar,
+        referer: 'https://www.google.com/',
+        headers: _browserHeaders(),
+        timeout: 20000,
+        followRedirects: true,
+      });
+
+      html = page.body || '';
+
+      // CF / 403 detection
+      const blocked =
+        page.status === 403 ||
+        page.status === 503 ||
+        /Just a moment|cf-browser-verification|challenge-platform|cf-challenge/i.test(html);
+
+      if (!blocked && page.status < 400) {
+        direct = _extractDirect(html);
+      } else {
+        console.warn(`[mediafire] page blocked status=${page.status} — using fallback`);
+      }
+    } catch (e) {
+      console.warn('[mediafire] page fetch failed:', e.message);
+    }
+
+    // ── 3) FORCEFUL: Jina reader fallback (bypasses CF) ───────────────
+    if (!direct) {
+      console.log('[mediafire] → jina.ai fallback');
+      try {
+        const jinaUrl = `https://r.jina.ai/${pageUrl}`;
+        const jina = await rawGet(jinaUrl, {
+          headers: {
+            Accept: 'text/plain,text/html,*/*',
+            'User-Agent': 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)',
+          },
+          timeout: 35000,
+        });
+        const body = jina.body || '';
+        direct = _extractDirect(body);
+
+        // jina sometimes wraps URL in markdown
+        if (!direct) {
+          const md = body.match(/\[Download[^\]]*\]\((https?:\/\/download\d+\.mediafire\.com\/[^)\s]+)\)/i);
+          if (md) direct = md[1];
+        }
+        if (!direct) {
+          const plain = body.match(/(https?:\/\/download\d+\.mediafire\.com\/[^\s"'<>\)]+)/i);
+          if (plain) direct = plain[1];
+        }
+      } catch (e) {
+        console.warn('[mediafire] jina fallback failed:', e.message);
+      }
+    }
+
+    // ── 4) Last resort: alternate path / ?download_repair style ───────
     if (!direct) {
       try {
-        const tryUrl = `https://www.mediafire.com/file/${key}/file?download=1`;
-        const r2 = await rawGet(tryUrl, {
+        const alt = await rawGet(`https://www.mediafire.com/file/${key}`, {
           jar,
-          referer: pageUrl,
+          referer: 'https://www.google.com/',
+          headers: _browserHeaders(),
           timeout: 15000,
-          followRedirects: false, // we want the Location header
+          followRedirects: true,
         });
-        const loc = r2.headers?.location || r2.headers?.Location;
-        if (loc && /download\d+\.mediafire\.com/i.test(loc)) {
-          direct = loc.startsWith('http') ? loc : `https://www.mediafire.com${loc}`;
-        }
+        direct = _extractDirect(alt.body || '');
       } catch (_) {}
     }
 
     if (!direct) {
-      console.error('[mediafire] snippet:', html.slice(0, 2000));
-      throw new Error('MediaFire: direct download URL not found in page');
+      throw new Error(
+        'MediaFire: direct link not found (Cloudflare blocked + fallback failed). ' +
+        'Try again or use a residential proxy.'
+      );
     }
 
-    direct = direct.replace(/&amp;/g, '&').trim();
+    direct = direct.replace(/&amp;/g, '&').replace(/[)\]>]+$/, '').trim();
 
-    // ── Metadata ───────────────────────────────────────────────────────
-    const meta = _parseMeta(html, key, direct);
+    // filename from direct URL if better
+    try {
+      const pathName = decodeURIComponent(new URL(direct).pathname.split('/').pop() || '');
+      if (pathName.includes('.') && pathName.length > 3) meta.filename = pathName;
+    } catch (_) {}
 
     const servers = [{
       label    : 'MediaFire Direct',
@@ -126,56 +169,64 @@ class MediaFire extends BaseSite {
       bypassed : true,
       resumable: true,
       headers  : {
-        'Referer'   : pageUrl,
+        Referer   : pageUrl,
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       },
     }];
 
-    return this._result(key, meta, servers, {
-      source_url: pageUrl,
-      page_url  : pageUrl,
-    });
+    return this._result(key, meta, servers, { source_url: pageUrl });
   }
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
-function _attr(html, re) {
-  const m = html.match(re);
-  return m ? m[1].replace(/&amp;/g, '&') : null;
+function _browserHeaders() {
+  return {
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Cache-Control': 'no-cache',
+    Pragma: 'no-cache',
+    'Upgrade-Insecure-Requests': '1',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    'Sec-Fetch-User': '?1',
+    'sec-ch-ua': '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+    'sec-ch-ua-mobile': '?0',
+    'sec-ch-ua-platform': '"Windows"',
+  };
 }
 
-function _parseMeta(html, fallbackId, directUrl) {
-  const meta = { filename: fallbackId };
+function _extractDirect(html) {
+  if (!html) return null;
 
-  // <title> or filename from page
-  const title =
-    html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim() ||
-    html.match(/class=["'][^"']*filename[^"']*["'][^>]*>([^<]+)</i)?.[1]?.trim();
+  const patterns = [
+    /id=["']downloadButton["'][^>]*href=["']([^"']+)["']/i,
+    /href=["']([^"']+)["'][^>]*id=["']downloadButton["']/i,
+    /class=["'][^"']*popsok[^"']*["'][^>]*href=["']([^"']+)["']/i,
+    /href=["']([^"']+)["'][^>]*class=["'][^"']*popsok[^"']*["']/i,
+    /aria-label=["']Download file["'][^>]*href=["']([^"']+)["']/i,
+    /href=["']([^"']+)["'][^>]*aria-label=["']Download file["']/i,
+    /\[Download[^\]]*\]\((https?:\/\/download\d+\.mediafire\.com\/[^)\s]+)\)/i,
+    /(https?:\/\/download\d+\.mediafire\.com\/[^\s"'<>\)]+)/i,
+  ];
 
-  if (title) {
-    meta.title = title
-      .replace(/\s*-\s*MediaFire.*$/i, '')
-      .replace(/\s*\|\s*MediaFire.*$/i, '')
-      .trim();
-    meta.filename = meta.title || fallbackId;
-  }
-
-  // size
-  const size =
-    html.match(/(\d+(?:\.\d+)?\s*(?:GB|MB|KB|B))\b/i)?.[1] ||
-    html.match(/class=["'][^"']*file[_-]?size[^"']*["'][^>]*>([^<]+)</i)?.[1]?.trim();
-  if (size) meta.size = size.trim();
-
-  // try to get clean name from direct URL path
-  try {
-    const pathName = new URL(directUrl).pathname.split('/').pop();
-    if (pathName && pathName.includes('.') && pathName.length > 3) {
-      meta.filename = decodeURIComponent(pathName);
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m && m[1] && /download\d+\.mediafire\.com/i.test(m[1])) {
+      return m[1].replace(/&amp;/g, '&').trim();
     }
-  } catch (_) {}
+  }
+  return null;
+}
 
-  return meta;
+function _fmtSize(bytes) {
+  if (!bytes || bytes <= 0) return undefined;
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let n = bytes;
+  while (n >= 1024 && i < 4) { n /= 1024; i++; }
+  return `${n.toFixed(i > 0 ? 1 : 0)} ${u[i]}`;
 }
 
 module.exports = new MediaFire();
