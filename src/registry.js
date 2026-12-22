@@ -27,6 +27,7 @@ const SITE_FILES = [
   'savefiles.js',
   'terabox.js',
   'mediafire.js',
+  'vegacity.js',
 ];
 
 class SiteRegistry {
