@@ -18,7 +18,7 @@ class XCloud extends BaseSite {
     super();
     this.name    = 'XCloud';
     this.id      = 'xcloud';
-    this.version = '1.1.0';
+    this.version = '1.2.0';
     this.domains = [
       'xcloud1.space', 'xcloud1.sbs', 'xcloud1.asia',
       'xcloud.space', 'xcloud.sbs', 'xcloud.asia',
@@ -42,7 +42,7 @@ class XCloud extends BaseSite {
 
   validate(html) {
     return {
-      valid: /Generate Direct Download|Download Link Generated|xCloud|\/redirect\//i.test(html || ''),
+      valid: /Generate Direct Download|Download Link Generated|xCloud|\/redirect\/|token=/i.test(html || ''),
       reason: 'Missing XCloud structure',
     };
   }
@@ -56,7 +56,6 @@ class XCloud extends BaseSite {
       id, host, existingToken, jar
     );
 
-    // warm cgi (best-effort)
     try {
       await rawGet(`https://${liveHost}/cgi/${id}`, {
         jar,
@@ -72,40 +71,60 @@ class XCloud extends BaseSite {
     let finalHtml = html1;
     let finalPage = url1;
 
-    if (/Download Link Generated/i.test(html1) && /\/redirect\//i.test(html1)) {
-      // already final
-    } else {
+    const alreadyFinal =
+      /Download Link Generated/i.test(html1) && /\/redirect\//i.test(html1);
+
+    if (!alreadyFinal) {
       let tokenUrl = existingToken
         ? `https://${liveHost}/${id}?token=${existingToken}`
         : _extractTokenUrl(html1, url1, id);
 
       if (!tokenUrl) {
-        // token sometimes only on .sbs — probe mirrors
+        console.warn('[xcloud] token not in primary HTML — probing mirrors…');
         tokenUrl = await _probeTokenOnMirrors(id, jar, url1);
       }
-      if (!tokenUrl) throw new Error('XCloud: generate token URL not found');
 
-      await sleep(600);
-
-      const r2 = await _getWithRetry(tokenUrl, {
-        jar,
-        referer: url1,
-        headers: _browserHeaders(url1),
-        timeout: 25000,
-      }, id);
-
-      if (!r2 || r2.status >= 400) {
-        throw new Error(`XCloud: HTTP ${r2?.status || 'fail'} on token page`);
+      // bare token fallback
+      if (!tokenUrl) {
+        const tm = html1.match(/[?&]token=([A-Za-z0-9_-]{30,})/i);
+        if (tm) tokenUrl = `https://xcloud1.sbs/${id}?token=${tm[1]}`;
       }
-      finalHtml = r2.body || '';
-      finalPage = r2.finalUrl || tokenUrl;
 
-      // still no buttons? try same path on other hosts
-      if (!/\/redirect\//i.test(finalHtml)) {
-        const alt = await _tryTokenMirrors(id, tokenUrl, jar, url1);
-        if (alt) {
-          finalHtml = alt.html;
-          finalPage = alt.url;
+      if (!tokenUrl) {
+        const early = _parseRedirectButtons(html1, url1);
+        if (early.length) {
+          finalHtml = html1;
+          finalPage = url1;
+        } else {
+          console.error('[xcloud] html len', html1.length, 'snippet', html1.slice(0, 600));
+          throw new Error('XCloud: generate token URL not found');
+        }
+      }
+
+      if (tokenUrl) {
+        console.log('[xcloud] token URL:', tokenUrl.slice(0, 100));
+        await sleep(600);
+
+        const r2 = await _getWithRetry(tokenUrl, {
+          jar,
+          referer: url1,
+          headers: _browserHeaders(url1),
+          timeout: 25000,
+        }, id);
+
+        if (!r2 || r2.status >= 400) {
+          throw new Error(`XCloud: HTTP ${r2?.status || 'fail'} on token page`);
+        }
+
+        finalHtml = r2.body || '';
+        finalPage = r2.finalUrl || tokenUrl;
+
+        if (!/\/redirect\//i.test(finalHtml)) {
+          const alt = await _tryTokenMirrors(id, tokenUrl, jar, url1);
+          if (alt) {
+            finalHtml = alt.html;
+            finalPage = alt.url;
+          }
         }
       }
     }
@@ -113,7 +132,7 @@ class XCloud extends BaseSite {
     // ── Stage 3: parse + resolve /redirect/ ────────────────────────────
     const pending = _parseRedirectButtons(finalHtml, finalPage);
     if (pending.length === 0) {
-      console.error('[xcloud] snippet:', finalHtml.slice(0, 600));
+      console.error('[xcloud] final snippet:', finalHtml.slice(0, 600));
       throw new Error('XCloud: no download buttons found');
     }
 
@@ -134,7 +153,6 @@ class XCloud extends BaseSite {
           bypassed: true,
         });
 
-        // optional gofile chain
         if (/gofile\.io\/d\//i.test(direct)) {
           try {
             const registry = require('../registry');
@@ -146,7 +164,11 @@ class XCloud extends BaseSite {
                 for (const s of res.servers) {
                   if (s.url && !seen.has(s.url)) {
                     seen.add(s.url);
-                    servers.push({ ...s, via: 'xcloud→' + plugin.id, source_label: p.label });
+                    servers.push({
+                      ...s,
+                      via: 'xcloud→' + plugin.id,
+                      source_label: p.label,
+                    });
                   }
                 }
               }
@@ -175,7 +197,10 @@ class XCloud extends BaseSite {
     }
 
     servers.sort((a, b) => _priority(a.server) - _priority(b.server));
-    return this._result(id, meta, servers, { final_page: finalPage, host: liveHost });
+    return this._result(id, meta, servers, {
+      final_page: finalPage,
+      host: liveHost,
+    });
   }
 }
 
@@ -183,7 +208,8 @@ class XCloud extends BaseSite {
 
 function _browserHeaders(referer) {
   return {
-    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    Accept:
+      'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
     'Cache-Control': 'no-cache',
     Pragma: 'no-cache',
@@ -198,11 +224,14 @@ function _browserHeaders(referer) {
 function _isBlocked(status, body) {
   if (status === 403 || status === 503 || status === 429) return true;
   const b = (body || '').slice(0, 2000).toLowerCase();
-  return b.includes('just a moment') || b.includes('cf-browser-verification')
-      || b.includes('attention required') || b.includes('cloudflare');
+  return (
+    b.includes('just a moment') ||
+    b.includes('cf-browser-verification') ||
+    b.includes('attention required') ||
+    (b.includes('cloudflare') && b.includes('challenge'))
+  );
 }
 
-/** Try original host then all mirrors until HTML looks valid */
 async function _fetchSharePage(id, preferredHost, existingToken, jar) {
   const hosts = [preferredHost, ...MIRROR_HOSTS]
     .filter(Boolean)
@@ -237,8 +266,7 @@ async function _fetchSharePage(id, preferredHost, existingToken, jar) {
         errors.push(`${h}: short body`);
         continue;
       }
-      // must look like xcloud page
-      if (!/card-header|Generate Direct|Download Link Generated|File Size|xCloud/i.test(body)) {
+      if (!/card-header|Generate Direct|Download Link Generated|File Size|xCloud|token=/i.test(body)) {
         errors.push(`${h}: not xcloud page`);
         continue;
       }
@@ -255,21 +283,9 @@ async function _fetchSharePage(id, preferredHost, existingToken, jar) {
     }
   }
 
-  // last resort: jina reader (metadata only — token may be missing)
-  try {
-    const jinaUrl = `https://r.jina.ai/https://${hosts[0]}/${id}`;
-    const jr = await rawGet(jinaUrl, { timeout: 25000, headers: { Accept: 'text/plain' } });
-    if (jr.status < 400 && (jr.body || '').length > 200) {
-      console.warn('[xcloud] using jina fallback (token may be incomplete)');
-      return {
-        html: jr.body,
-        url: `https://${hosts[0]}/${id}`,
-        host: hosts[0],
-      };
-    }
-  } catch (_) {}
-
-  throw new Error(`XCloud: HTTP 403 (all mirrors blocked): ${errors.slice(0, 4).join('; ')}`);
+  throw new Error(
+    `XCloud: HTTP 403 (all mirrors blocked): ${errors.slice(0, 4).join('; ')}`
+  );
 }
 
 async function _getWithRetry(url, opts, id) {
@@ -280,28 +296,28 @@ async function _getWithRetry(url, opts, id) {
     console.warn('[xcloud] get retry primary:', e.message);
   }
 
-  // rewrite host and retry
-  let pathToken = '';
+  let pathname = '';
+  let search = '';
   try {
     const u = new URL(url);
-    pathToken = u.pathname + u.search;
+    pathname = u.pathname;
+    search = u.search;
   } catch (_) {
     return null;
   }
 
   for (const h of MIRROR_HOSTS) {
-    const alt = `https://${h}${pathToken.includes(id) ? pathToken : '/' + id + (pathToken.includes('token=') ? pathToken.slice(pathToken.indexOf('?')) : '')}`;
-    // safer rebuild
-    let rebuilt;
+    const rebuilt = `https://${h}${pathname}${search}`;
     try {
-      const u = new URL(url);
-      rebuilt = `https://${h}${u.pathname}${u.search}`;
-    } catch (_) {
-      continue;
-    }
-    try {
-      const r = await rawGet(rebuilt, { ...opts, referer: `https://${h}/` });
-      if (!_isBlocked(r.status, r.body) && r.status < 400 && (r.body || '').length > 500) {
+      const r = await rawGet(rebuilt, {
+        ...opts,
+        referer: `https://${h}/`,
+      });
+      if (
+        !_isBlocked(r.status, r.body) &&
+        r.status < 400 &&
+        (r.body || '').length > 500
+      ) {
         console.log(`[xcloud] retry OK via ${h}`);
         return r;
       }
@@ -320,8 +336,16 @@ async function _probeTokenOnMirrors(id, jar, referer) {
         timeout: 15000,
       });
       if (_isBlocked(r.status, r.body)) continue;
-      const t = _extractTokenUrl(r.body || '', r.finalUrl || `https://${h}/${id}`, id);
+
+      const t = _extractTokenUrl(
+        r.body || '',
+        r.finalUrl || `https://${h}/${id}`,
+        id
+      );
       if (t) return t;
+
+      const tm = (r.body || '').match(/[?&]token=([A-Za-z0-9_-]{30,})/i);
+      if (tm) return `https://xcloud1.sbs/${id}?token=${tm[1]}`;
     } catch (_) {}
   }
   return null;
@@ -329,7 +353,11 @@ async function _probeTokenOnMirrors(id, jar, referer) {
 
 async function _tryTokenMirrors(id, tokenUrl, jar, referer) {
   let search = '';
-  try { search = new URL(tokenUrl).search; } catch (_) { return null; }
+  try {
+    search = new URL(tokenUrl).search;
+  } catch (_) {
+    return null;
+  }
 
   for (const h of MIRROR_HOSTS) {
     const u = `https://${h}/${id}${search}`;
@@ -364,13 +392,16 @@ async function _resolveRedirect(url, referer, jar) {
   let loc = r.location || r.headers?.location || r.headers?.Location || null;
   if (!loc) {
     const body = r.body || '';
-    const mm = body.match(/location\.href\s*=\s*["']([^"']+)["']/i)
-            || body.match(/content=["']\d+;\s*url=([^"']+)["']/i);
+    const mm =
+      body.match(/location\.href\s*=\s*["']([^"']+)["']/i) ||
+      body.match(/content=["']\d+;\s*url=([^"']+)["']/i);
     if (mm) loc = mm[1];
   }
   if (!loc) throw new Error(`no Location (HTTP ${r.status})`);
   if (!/^https?:\/\//i.test(loc)) {
-    try { loc = new URL(loc, url).href; } catch (_) {}
+    try {
+      loc = new URL(loc, url).href;
+    } catch (_) {}
   }
   return _cleanUrl(loc);
 }
@@ -388,20 +419,65 @@ function _parseMeta(html, fallbackId) {
   if (title) meta.filename = title[1].replace(/\s+/g, ' ').trim();
   const hdr = html.match(/card-header[^>]*>\s*([^<\n]{5,250})/i);
   if (hdr) meta.filename = hdr[1].trim();
-  const size = html.match(/id=["']size["'][^>]*>\s*([^<]+)/i)
-            || html.match(/File Size\s*<i[^>]*>\s*([^<]+)/i);
+  const size =
+    html.match(/id=["']size["'][^>]*>\s*([^<]+)/i) ||
+    html.match(/File Size\s*<i[^>]*>\s*([^<]+)/i);
   if (size) meta.size = size[1].trim();
   return meta;
 }
 
 function _extractTokenUrl(html, pageUrl, id) {
-  let m = html.match(/href=["'](https?:\/\/[^"']+\?token=[^"']+)["']/i);
-  if (m) return _cleanUrl(m[1]);
+  if (!html) return null;
 
-  m = html.match(/href=["']([^"']*\?token=[^"']+)["']/i);
+  // 1) absolute href
+  let m = html.match(
+    /href\s*=\s*["'](https?:\/\/[^"'\s>]+\?token=[A-Za-z0-9_-]+)["']/i
+  );
+  if (m) return m[1].trim();
+
+  // 2) href may span / have long token
+  m = html.match(
+    /href\s*=\s*["'](https?:\/\/[^"']+\?token=[A-Za-z0-9_-]+)["']/i
+  );
+  if (m) return m[1].trim();
+
+  // 3) relative
+  m = html.match(/href\s*=\s*["']([^"']*\?token=[A-Za-z0-9_-]+)["']/i);
   if (m) {
-    try { return new URL(m[1], pageUrl).href; } catch (_) {}
+    try {
+      return new URL(m[1], pageUrl).href;
+    } catch (_) {}
   }
+
+  // 4) bare token → build URL (prefer .sbs)
+  m = html.match(/[?&]token=([A-Za-z0-9_-]{30,})/i);
+  if (m) {
+    const token = m[1];
+    try {
+      const u = new URL(pageUrl);
+      const host = /sbs/i.test(u.hostname) ? u.hostname : 'xcloud1.sbs';
+      return `https://${host}/${id}?token=${token}`;
+    } catch (_) {
+      return `https://xcloud1.sbs/${id}?token=${token}`;
+    }
+  }
+
+  // 5) near "Generate Direct"
+  m =
+    html.match(
+      /Generate Direct[\s\S]{0,500}?href\s*=\s*["']([^"']+)["']/i
+    ) ||
+    html.match(
+      /href\s*=\s*["']([^"']+)["'][\s\S]{0,500}?Generate Direct/i
+    );
+  if (m && /token=/i.test(m[1])) {
+    try {
+      return new URL(m[1], pageUrl).href;
+    } catch (_) {
+      return m[1];
+    }
+  }
+
   return null;
 }
 
@@ -415,7 +491,11 @@ function _parseRedirectButtons(html, pageUrl) {
     const text = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
     if (!/\/redirect\//i.test(href)) continue;
     if (!/^https?:\/\//i.test(href)) {
-      try { href = new URL(href, pageUrl).href; } catch (_) { continue; }
+      try {
+        href = new URL(href, pageUrl).href;
+      } catch (_) {
+        continue;
+      }
     }
     if (seen.has(href)) continue;
     seen.add(href);
@@ -439,17 +519,26 @@ function _guessServer(url, label = '') {
   if (u.includes('gofile.io') || l.includes('gofile')) return 'gofile';
   if (u.includes('odin') || l.includes('odin')) return 'odin';
   if (u.includes('t.me') || l.includes('telegram')) return 'telegram';
-  if (u.includes('saveforest') || l.includes('10gb') || l.includes('zip')) return '10gbps';
+  if (u.includes('saveforest') || l.includes('10gb') || l.includes('zip'))
+    return '10gbps';
   if (u.includes('pixeldrain')) return 'pixeldrain';
   if (u.includes('r2.cloudflare')) return 'r2';
   return 'direct';
 }
 
 function _priority(server) {
-  return {
-    gofile: 0, odin: 1, r2: 2, '10gbps': 3,
-    pixeldrain: 5, telegram: 8, redirect: 15, direct: 10,
-  }[server] ?? 20;
+  return (
+    {
+      gofile: 0,
+      odin: 1,
+      r2: 2,
+      '10gbps': 3,
+      pixeldrain: 5,
+      telegram: 8,
+      redirect: 15,
+      direct: 10,
+    }[server] ?? 20
+  );
 }
 
 module.exports = new XCloud();
