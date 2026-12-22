@@ -8,7 +8,7 @@ class HubCloud extends BaseSite {
     super();
     this.name    = 'HubCloud';
     this.id      = 'hubcloud';
-    this.version = '2.2.0';
+    this.version = '2.3.0';
     this.domains = [
       'hubcloud.pw', 'hubcloud.cx', 'hubcloud.mov', 'hubcloud.ist', 'hubcloud.ink',
       'hubcloud.in', 'hubcloud.fans', 'hubcloud.club',
@@ -17,14 +17,13 @@ class HubCloud extends BaseSite {
 
   extract(url) {
     const u = new URL(url);
-    // drive | d | file | video | box
     const match = u.pathname.match(/\/(drive|d|file|video|box)\/([a-zA-Z0-9_-]+)/);
     if (!match) throw new Error('HubCloud: cannot extract file ID from URL');
     return {
       pathType: match[1],
       id: match[2],
       host: u.hostname,
-      token: u.searchParams.get('t') || null, // already on ?t= page
+      token: u.searchParams.get('t') || null,
     };
   }
 
@@ -61,9 +60,10 @@ class HubCloud extends BaseSite {
       );
 
       for (const host of candidateHosts) {
-        const pathsToTry = pathType === 'drive' || pathType === 'box'
-          ? [`/${pathType}/${id}`]
-          : [`/${pathType}/${id}`, `/drive/${id}`, `/box/${id}`];
+        const pathsToTry =
+          pathType === 'drive' || pathType === 'box' || pathType === 'video'
+            ? [`/${pathType}/${id}`]
+            : [`/${pathType}/${id}`, `/drive/${id}`, `/video/${id}`, `/box/${id}`];
 
         for (const p of pathsToTry) {
           const candidateUrl = `https://${host}${p}`;
@@ -87,21 +87,20 @@ class HubCloud extends BaseSite {
     globalJar.set('xla', 's4t');
     globalJar.set('xyt', '1');
 
-    // ── Detect flow: /box/ vs /drive/ ──────────────────────────────────
+    // ONLY real /box/ path uses box flow
+    // /video/ and /drive/ both say "Generate Direct Download" but use gamerxyt
     const isBoxFlow =
       pathType === 'box' ||
-      /\/box\//i.test(url1) ||
-      /Generate Direct Download/i.test(html1) ||
-      /[?&]t=[a-f0-9]{8,}/i.test(html1);
+      /\/box\//i.test(url1 || '') ||
+      /\/box\//i.test(url);
 
     let finalHtml = html1;
     let finalPage = url1;
 
     if (isBoxFlow) {
-      // ── BOX FLOW: Generate link → ?t=TOKEN page with servers ────────
+      // ── BOX FLOW: ?t=TOKEN page ─────────────────────────────────────
       let genUrl = null;
 
-      // already on ?t= page?
       if (existingToken || /[?&]t=[a-f0-9]+/i.test(url1)) {
         genUrl = url1;
       } else {
@@ -109,7 +108,6 @@ class HubCloud extends BaseSite {
       }
 
       if (!genUrl) {
-        // maybe servers already on first page
         const early = await _parseServers(html1, url1);
         if (early.length) {
           early.sort((a, b) => _priority(a.server) - _priority(b.server));
@@ -132,11 +130,11 @@ class HubCloud extends BaseSite {
         throw new Error('HubCloud: box generate page empty');
       }
     } else {
-      // ── DRIVE FLOW: gamerxyt token ───────────────────────────────────
+      // ── DRIVE / VIDEO FLOW → gamerxyt (host=hubcloud | hubvid) ───────
       const tokenUrl = _extractGamerxytToken(html1);
       if (!tokenUrl) throw new Error('HubCloud: token URL not found');
 
-      await sleep(2600);
+      await sleep(2000);
 
       const r2 = await rawGet(tokenUrl, { referer: url1 });
       finalHtml = typeof r2.body === 'string' ? r2.body : '';
@@ -152,6 +150,7 @@ class HubCloud extends BaseSite {
     }
 
     servers.sort((a, b) => _priority(a.server) - _priority(b.server));
+
     return this._result(id, meta, servers, {
       final_page: finalPage,
       flow: isBoxFlow ? 'box' : 'drive',
@@ -198,7 +197,7 @@ function _parseMeta(html) {
   return meta;
 }
 
-/** /drive/ → gamerxyt.com token */
+/** /drive/ + /video/ → gamerxyt.com (host=hubcloud | hubvid) */
 function _extractGamerxytToken(html) {
   const patterns = [
     /href=["'](https?:\/\/gamerxyt\.com[^"']+)["']/i,
@@ -212,12 +211,8 @@ function _extractGamerxytToken(html) {
   return null;
 }
 
-/**
- * /box/ → Generate Direct Download Link
- * e.g. https://hubcloud.mov/box/bdknk5dnptmltg3?t=8bf36d34afa2a82c
- */
+/** /box/ → Generate link with ?t=TOKEN */
 function _extractBoxToken(html, pageUrl, id) {
-  // id="download" href="...?t=..."
   const patterns = [
     /id=["']download["'][^>]*href=["']([^"']+\?t=[a-f0-9]+)["']/i,
     /href=["']([^"']+\?t=[a-f0-9]+)["'][^>]*id=["']download["']/i,
@@ -231,7 +226,6 @@ function _extractBoxToken(html, pageUrl, id) {
     if (!m) continue;
     let u = m[1];
     if (/^[a-f0-9]+$/i.test(u)) {
-      // only token hash — build URL
       try {
         const base = new URL(pageUrl);
         u = `${base.origin}/box/${id}?t=${u}`;
@@ -261,8 +255,8 @@ async function _parseServers(html, referer) {
       return;
     }
 
-    if (/gamerxyt\.com|t\.me\/|google\.com|fontawesome|bootstrap|one\.one\.one\.one|sweetalert/i.test(url)
-        && !/t3dl\.php|\/drive\/zd\/|r2\.cloudflare|workers\.dev|pixeldrain|fuckingfast|hbplay|gpdl|gofile|transfer\.it/i.test(url)) {
+    if (/gamerxyt\.com|t\.me\/|google\.com|fontawesome|bootstrap|one\.one\.one\.one|sweetalert|bit\.ly|winexch|adsboost|bonuscaf/i.test(url)
+        && !/t3dl\.php|\/drive\/zd\/|r2\.cloudflare|workers\.dev|pixeldrain|fuckingfast|hbplay|gpdl|gofile|transfer\.it|\/tg\/go/i.test(url)) {
       return;
     }
 
@@ -272,7 +266,7 @@ async function _parseServers(html, referer) {
 
   const pending = [];
 
-  // Labelled <a> buttons
+  // ── A) Labelled <a> buttons ─────────────────────────────────────────
   const aRe = /<a\s[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
   let m;
   while ((m = aRe.exec(html)) !== null) {
@@ -285,9 +279,10 @@ async function _parseServers(html, referer) {
     if (lm) label = lm[1].trim();
     else if (/Download File/i.test(text)) label = 'DL Server';
     else if (/Watch Online/i.test(text)) label = 'Watch Online';
-    else if (/Generate Direct/i.test(text)) continue; // not a final link
+    else if (/Download From Telegram|Telegram/i.test(text)) label = 'Telegram';
+    else if (/Generate Direct/i.test(text)) continue;
 
-    if (!label && !/r2\.cloudflare|workers\.dev|pixeldrain|fuckingfast|hbplay|gpdl|t3dl|\/drive\/zd\/|gofile|transfer\.it/i.test(href)) {
+    if (!label && !/r2\.cloudflare|workers\.dev|pixeldrain|fuckingfast|hbplay|gpdl|t3dl|\/drive\/zd\/|gofile|transfer\.it|\/tg\/go/i.test(href)) {
       continue;
     }
     if (!label) label = _labelFromUrl(href);
@@ -302,14 +297,21 @@ async function _parseServers(html, referer) {
     }
 
     push(label, href, _guessServer(href));
+
+    // PixelDrain page link → also emit API direct
+    const pxlId = href.match(/pixeldrain\.(?:com|dev|net)\/u\/([a-zA-Z0-9]+)/i);
+    if (pxlId) {
+      push('PixelDrain Direct', `https://pixeldrain.com/api/file/${pxlId[1]}?download`, 'pixeldrain');
+    }
   }
 
-  // Regex fallbacks
+  // ── B) Regex fallbacks ──────────────────────────────────────────────
   const fallbacks = [
     { label: 'FSLv2 Server', server: 'r2', re: /href=["'](https:\/\/[a-z0-9]+\.r2\.cloudflarestorage\.com\/[^"']+)["']/gi },
     { label: 'FSL Server', server: 'r2', re: /href=["'](https:\/\/[a-z0-9]+\.r2\.cloudflarestorage\.com\/hub\/[^"']+)["']/gi },
     { label: '10Gbps Server', server: '10gbps', re: /href=["'](https:\/\/gpdl\.hubcloud[^"']+)["']/gi },
-    { label: 'PixelDrain Server', server: 'pixeldrain', re: /href=["'](https?:\/\/pixeldrain[^"']+)["']/gi },
+    { label: 'PixelDrain Server', server: 'pixeldrain', re: /href=["'](https?:\/\/(?:www\.)?pixeldrain\.(?:com|dev|net)\/u\/[^"']+)["']/gi },
+    { label: 'PixelDrain Direct', server: 'pixeldrain', re: /href=["'](https?:\/\/(?:www\.)?pixeldrain\.(?:com|dev|net)\/api\/file\/[^"']+)["']/gi },
     { label: 'Gofile Server', server: 'gofile', re: /href=["'](https?:\/\/gofile\.io\/[^"']+)["']/gi },
     { label: 'MGT Server', server: 'transfer', re: /href=["'](https?:\/\/transfer\.it\/[^"']+)["']/gi },
     { label: 'Buzz Server', server: 'buzz', re: /href=["'](https:\/\/fuckingfast\.net\/[^"']+)["']/gi },
@@ -319,30 +321,48 @@ async function _parseServers(html, referer) {
   ];
   for (const { label, server, re } of fallbacks) {
     re.lastIndex = 0;
-    while ((m = re.exec(html)) !== null) push(label, m[1], server);
+    while ((m = re.exec(html)) !== null) {
+      push(label, m[1], server);
+      const pxlId = m[1].match(/pixeldrain\.(?:com|dev|net)\/u\/([a-zA-Z0-9]+)/i);
+      if (pxlId) {
+        push('PixelDrain Direct', `https://pixeldrain.com/api/file/${pxlId[1]}?download`, 'pixeldrain');
+      }
+    }
   }
 
   const pxlJs = html.match(/var\s+pxl\s*=\s*["'](https?:\/\/pixeldrain[^"']+)["']/i);
-  if (pxlJs) push('PixelDrain Server', pxlJs[1], 'pixeldrain');
+  if (pxlJs) {
+    push('PixelDrain Server', pxlJs[1], 'pixeldrain');
+    const id = pxlJs[1].match(/\/u\/([a-zA-Z0-9]+)/i);
+    if (id) push('PixelDrain Direct', `https://pixeldrain.com/api/file/${id[1]}?download`, 'pixeldrain');
+  }
 
+  // Full signed R2 from JS
   const jsR2 = /https:\/\/[a-z0-9.-]+\.r2\.cloudflarestorage\.com\/[^\s"'<>\\]+X-Amz-Signature=[a-f0-9]+[^\s"'<>\\]*/gi;
   while ((m = jsR2.exec(html)) !== null) {
     const u = _cleanUrl(m[0]);
     if (_isCompleteSignedUrl(u)) push(_labelFromUrl(u), u, _guessServer(u));
   }
 
-  // Resolve T3 / TBOX intermediates (drive flow)
+  // ── C) Resolve T3 / TBOX ────────────────────────────────────────────
   for (const p of pending) {
     try {
       if (p.kind === 't3') {
         const direct = await _resolveT3(p.url, referer);
-        if (direct && _isCompleteSignedUrl(direct)) push(p.label, direct, 't3');
-        else console.warn('[hubcloud] T3 resolve failed / incomplete');
+        if (direct && _isCompleteSignedUrl(direct)) {
+          push(p.label, direct, 't3');
+        } else {
+          console.warn('[hubcloud] T3 resolve failed / incomplete');
+        }
       } else if (p.kind === 'tbox') {
         const tboxLinks = await _resolveTbox(p.url, referer);
         if (tboxLinks.length) {
           tboxLinks.forEach((u, i) =>
-            push(tboxLinks.length > 1 ? `${p.label} Part ${i + 1}` : p.label, u, 'tbox')
+            push(
+              tboxLinks.length > 1 ? `${p.label} Part ${i + 1}` : p.label,
+              u,
+              'tbox'
+            )
           );
         }
       }
@@ -354,6 +374,7 @@ async function _parseServers(html, referer) {
   return links;
 }
 
+/** T3: headers only — never download file body */
 async function _resolveT3(url, referer) {
   const common = {
     referer: referer || 'https://gamerxyt.com/',
@@ -391,6 +412,7 @@ async function _resolveT3(url, referer) {
   return null;
 }
 
+/** TBOX: S = { link, links } in page script */
 async function _resolveTbox(url, referer) {
   const r = await rawGet(url, {
     referer: referer || 'https://gamerxyt.com/',
@@ -451,12 +473,14 @@ function _labelFromUrl(url) {
   if (u.includes('hub3/') || u.includes('fsl')) return 'FSLv2 Server';
   if (u.includes('.zip') || u.includes('cloudserver') || u.includes('/drive/zd/')) return 'TBOX Server';
   if (u.includes('workers.dev')) return 'DL Server';
+  if (u.includes('pixeldrain') && u.includes('/api/file/')) return 'PixelDrain Direct';
   if (u.includes('pixeldrain')) return 'PixelDrain Server';
   if (u.includes('gofile')) return 'Gofile Server';
   if (u.includes('transfer.it')) return 'MGT Server';
   if (u.includes('fuckingfast')) return 'Buzz Server';
   if (u.includes('hbplay')) return 'Watch Online';
   if (u.includes('gpdl')) return '10Gbps Server';
+  if (u.includes('/tg/')) return 'Telegram';
   return 'Direct Server';
 }
 
