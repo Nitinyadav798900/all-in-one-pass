@@ -29,6 +29,7 @@ const SITE_FILES = [
   'mediafire.js',
   'vegacity.js',
   'vcloud.js',
+  'xcloud.js',
 ];
 
 class SiteRegistry {
