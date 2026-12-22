@@ -17,7 +17,7 @@ class HubCloud extends BaseSite {
 
   extract(url) {
     const u = new URL(url);
-    const match = u.pathname.match(/\/(drive|d|file|video)\/([a-zA-Z0-9_-]+)/);
+    const match = u.pathname.match(/\/(drive|d|file|video|box)\/([a-zA-Z0-9_-]+)/);
     if (!match) throw new Error('HubCloud: cannot extract file ID from URL');
     return {
       pathType: match[1],
