@@ -1,401 +1,271 @@
-
 'use strict';
 
 const BaseSite = require('../site-base');
-const { rawGet, CookieJar } = require('../http');
-
-const ALLOWED_DOMAINS = ['vcloud.my'];
-
-const USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
-  'AppleWebKit/537.36 (KHTML, like Gecko) ' +
-  'Chrome/124.0.0.0 Safari/537.36';
+const { rawGet, sleep } = require('../http');
 
 class VCloud extends BaseSite {
   constructor() {
     super();
-
-    this.name = 'V-Cloud';
-    this.id = 'vcloud';
-    this.version = '2.0.0';
-    this.domains = ALLOWED_DOMAINS;
+    this.name    = 'VCloud';
+    this.id      = 'vcloud';
+    this.version = '1.0.0';
+    this.domains = [
+      'vcloud.my',
+      'vcloud.lol',
+      'vcloud.ink',
+      'vcloud.club',
+      'vcloud.vip',
+    ];
   }
-
-  // --------------------------------------------------
-  // URL VALIDATION
-  // --------------------------------------------------
 
   extract(url) {
-    let parsed;
-
-    try {
-      parsed = new URL(url);
-    } catch {
-      throw new Error('V-Cloud: Invalid URL');
-    }
-
-    if (!['http:', 'https:'].includes(parsed.protocol)) {
-      throw new Error('V-Cloud: Unsupported protocol');
-    }
-
-    const hostname = parsed.hostname.toLowerCase();
-
-    const allowed = this.domains.some(domain =>
-      hostname === domain ||
-      hostname.endsWith('.' + domain)
-    );
-
-    if (!allowed) {
-      throw new Error('V-Cloud: Unsupported domain');
-    }
-
-    const fileId = parsed.pathname
-      .split('/')
-      .filter(Boolean)
-      .pop();
-
-    if (!fileId) {
-      throw new Error('V-Cloud: File ID not found');
-    }
-
+    const u = new URL(url);
+    // /b8y9ezb9yz3tzy5  or  /b8y9ezb9yz3tzy5?token=...
+    const id = u.pathname.replace(/^\/|\/$/g, '').split('/')[0];
+    if (!id || id.length < 4) throw new Error('VCloud: cannot extract file ID');
     return {
-      fileId,
-      host: hostname,
-      origin: `${parsed.protocol}//${parsed.host}`
+      id,
+      host: u.hostname,
+      token: u.searchParams.get('token') || null,
     };
   }
-
-  // --------------------------------------------------
-  // PAGE VALIDATION
-  // --------------------------------------------------
 
   validate(html) {
-    const body = String(html || '');
-
-    const valid =
-      /vcloud/i.test(body) ||
-      /Download Link Generated/i.test(body) ||
-      /pixeldrain/i.test(body) ||
-      /Generate Download Link/i.test(body) ||
-      /id=["'](?:s3|pxl-1)["']/i.test(body);
-
     return {
-      valid,
-      reason: valid
-        ? null
-        : 'V-Cloud page structure not recognized'
+      valid: /Generate Download|Download Link Generated|atob\s*\(\s*atob|r2\.cloudflarestorage|pixeldrain/i.test(html || ''),
+      reason: 'Missing VCloud structure',
     };
   }
-
-  // --------------------------------------------------
-  // MAIN EXTRACTION
-  // --------------------------------------------------
 
   async bypass(url) {
-    const { fileId, host, origin } = this.extract(url);
-    const jar = new CookieJar();
+    const { id, host, token: existingToken } = this.extract(url);
+    const baseUrl = `https://${host}/${id}`;
 
-    const headers = {
-      'Accept':
-        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'en-US,en;q=0.9',
-      'Upgrade-Insecure-Requests': '1',
-      'Cache-Control': 'no-cache'
-    };
+    // ── Stage 1: share page (or already on ?token=) ───────────────────
+    let html;
+    let pageUrl = baseUrl;
 
-    // First request: obtain normal site session cookies.
+    if (existingToken) {
+      pageUrl = `${baseUrl}?token=${existingToken}`;
+      const r = await rawGet(pageUrl, {
+        referer: baseUrl,
+        headers: { Accept: 'text/html,*/*' },
+        timeout: 20000,
+      });
+      if (r.status >= 400) throw new Error(`VCloud: HTTP ${r.status} on token page`);
+      html = r.body || '';
+    } else {
+      const r1 = await rawGet(baseUrl, {
+        referer: 'https://www.google.com/',
+        headers: { Accept: 'text/html,*/*' },
+        timeout: 20000,
+      });
+      if (r1.status >= 400) throw new Error(`VCloud: HTTP ${r1.status}`);
+      html = r1.body || '';
+
+      // If already has servers (rare), parse now
+      if (/Download Link Generated|r2\.cloudflarestorage\.com/i.test(html)) {
+        // fall through to parse
+      } else {
+        // ── Stage 2: double-atob → token URL ──────────────────────────
+        const tokenUrl = _extractTokenUrl(html, baseUrl);
+        if (!tokenUrl) throw new Error('VCloud: generate token URL not found');
+
+        await sleep(1200);
+
+        const r2 = await rawGet(tokenUrl, {
+          referer: baseUrl,
+          headers: { Accept: 'text/html,*/*' },
+          timeout: 25000,
+        });
+        if (r2.status >= 400) {
+          throw new Error(`VCloud: HTTP ${r2.status} on token page (token expired?)`);
+        }
+        html = r2.body || '';
+        pageUrl = r2.finalUrl || tokenUrl;
+      }
+    }
+
+    const meta = _parseMeta(html, id);
+    const servers = _parseServers(html);
+
+    if (servers.length === 0) {
+      console.error('[vcloud] page snippet:', html.slice(0, 800));
+      throw new Error('VCloud: no download links found');
+    }
+
+    servers.sort((a, b) => _priority(a.server) - _priority(b.server));
+    return this._result(id, meta, servers, { final_page: pageUrl });
+  }
+}
+
+// ── helpers ───────────────────────────────────────────────────────────────
+
+function _cleanUrl(u) {
+  if (typeof u !== 'string') return '';
+  return u
+    .replace(/&amp;/g, '&')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\\//g, '/')
+    .replace(/[)\]>'"\s]+$/g, '')
+    .trim();
+}
+
+function _isCompleteSignedUrl(url) {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  if (!/r2\.cloudflarestorage\.com/i.test(url)) return true;
+  return /X-Amz-Signature=[a-f0-9]{16,}/i.test(url)
+      && /X-Amz-Algorithm=/i.test(url);
+}
+
+/** var url = atob(atob('BASE64')); */
+function _extractTokenUrl(html, baseUrl) {
+  // double atob
+  let m = html.match(/atob\s*\(\s*atob\s*\(\s*['"]([A-Za-z0-9+/=]+)['"]\s*\)\s*\)/i);
+  if (m) {
     try {
-      await rawGet(`${origin}/`, {
-        jar,
-        ua: USER_AGENT,
-        timeout: 12000,
-        maxRedirects: 5,
-        headers
-      });
-    } catch (error) {
-      console.warn('[vcloud] Homepage request:', error.message);
-    }
-
-    // Second request: retrieve the shared file page.
-    const page = await rawGet(url, {
-      jar,
-      ua: USER_AGENT,
-      referer: `${origin}/`,
-      timeout: 25000,
-      maxRedirects: 8,
-      maxBodyBytes: 5 * 1024 * 1024,
-      headers
-    });
-
-    const html = String(page.body || '');
-    const finalUrl = page.finalUrl || url;
-
-    if (page.status === 404) {
-      throw new Error('V-Cloud: File not found');
-    }
-
-    if (page.status === 403) {
-      const responseHeaders = page.headers || {};
-      const snippet = html
-        .replace(/<script[\s\S]*?<\/script>/gi, '')
-        .replace(/<style[\s\S]*?<\/style>/gi, '')
-        .replace(/<[^>]*>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 300);
-
-      const isCloudflare =
-        Boolean(responseHeaders['cf-ray']) ||
-        /cloudflare|cf-chl-|challenge-platform/i.test(html);
-
-      const reason = isCloudflare
-        ? 'Cloudflare access restriction'
-        : /captcha|verify you are human/i.test(html)
-          ? 'Verification required'
-          : 'Server denied the request';
-
-      throw new Error(
-        `V-Cloud: HTTP 403 — ${reason}. ` +
-        `CF-Ray: ${responseHeaders['cf-ray'] || 'N/A'}. ` +
-        `Response: ${snippet || 'No response body'}`
-      );
-    }
-
-    if (page.status >= 400) {
-      throw new Error(`V-Cloud: HTTP ${page.status}`);
-    }
-
-    if (page.skipped) {
-      throw new Error('V-Cloud: Response exceeded size limit');
-    }
-
-    if (!html || !this.validate(html).valid) {
-      throw new Error(
-        'V-Cloud: Invalid, expired or changed share page'
-      );
-    }
-
-    const metadata = this.parseMetadata(html, fileId);
-    const servers = this.parseServers(html, finalUrl);
-
-    if (!servers.length) {
-      throw new Error(
-        'V-Cloud: No publicly exposed download links found'
-      );
-    }
-
-    return this._result(fileId, metadata, servers, {
-      share_url: url,
-      final_url: finalUrl,
-      server_count: servers.length,
-      method: 'public-page-extraction'
-    });
+      const once  = Buffer.from(m[1], 'base64').toString('utf8');
+      const twice = Buffer.from(once, 'base64').toString('utf8');
+      if (twice.startsWith('http')) return _cleanUrl(twice);
+    } catch (_) {}
   }
 
-  // --------------------------------------------------
-  // METADATA
-  // --------------------------------------------------
-
-  parseMetadata(html, fileId) {
-    const title =
-      html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ||
-      html.match(
-        /class=["'][^"']*card-header[^"']*["'][^>]*>([\s\S]*?)<\/div>/i
-      )?.[1] ||
-      fileId;
-
-    const filename = decodeEntities(
-      title.replace(/<[^>]*>/g, '').trim()
-    );
-
-    const size =
-      html.match(
-        /id=["']size["'][^>]*>([\s\S]*?)<\/(?:i|span|div)>/i
-      )?.[1] ||
-      html.match(
-        /(?:File\s*)?Size\s*[:> ]+\s*([\d.]+\s*(?:GB|MB|KB|TB|B))/i
-      )?.[1] ||
-      null;
-
-    return {
-      filename: filename || fileId,
-      size: size ? decodeEntities(size).trim() : null,
-      mime_type: detectMime(filename)
-    };
-  }
-
-  // --------------------------------------------------
-  // PUBLIC LINK EXTRACTION
-  // --------------------------------------------------
-
-  parseServers(html, baseUrl) {
-    const results = new Map();
-
-    const add = (label, rawUrl, server) => {
-      if (!rawUrl) return;
-
-      const cleaned = decodeEntities(
-        String(rawUrl)
-          .trim()
-          .replace(/\\\//g, '/')
-          .replace(/&amp;/g, '&')
-      );
-
-      let parsed;
-
+  // single atob
+  m = html.match(/var\s+url\s*=\s*atob\s*\(\s*['"]([A-Za-z0-9+/=]+)['"]\s*\)/i);
+  if (m) {
+    try {
+      const decoded = Buffer.from(m[1], 'base64').toString('utf8');
+      if (decoded.startsWith('http')) return _cleanUrl(decoded);
+      // might be another base64 layer
       try {
-        parsed = new URL(cleaned, baseUrl);
-      } catch {
-        return;
-      }
-
-      if (!['http:', 'https:'].includes(parsed.protocol)) {
-        return;
-      }
-
-      const host = parsed.hostname.toLowerCase();
-
-      const allowed =
-        host === 'pixeldrain.dev' ||
-        host === 'pixeldrain.com' ||
-        host.endsWith('.r2.cloudflarestorage.com') ||
-        host.endsWith('.r2.dev') ||
-        host === 'storage.googleapis.com' ||
-        host === 'drive.google.com';
-
-      if (!allowed) return;
-
-      if (results.has(parsed.href)) return;
-
-      results.set(parsed.href, {
-        label,
-        url: parsed.href,
-        server,
-        playable: /\.(?:mp4|m3u8|mpd)(?:$|\?)/i.test(parsed.href),
-        bypassed: true
-      });
-    };
-
-    // Anchor URLs.
-    const anchors = html.matchAll(
-      /<a\b([^>]*?)href\s*=\s*["']([^"']+)["']([^>]*)>/gi
-    );
-
-    for (const match of anchors) {
-      const attrs = match[1] + ' ' + match[3];
-      const href = match[2];
-
-      if (/\bid=["']s3["']/i.test(attrs)) {
-        add('FSLv2 Server', href, 's3');
-      } else if (/\bid=["']pxl-1["']/i.test(attrs)) {
-        add('PixelServer', href, 'pixeldrain');
-      } else if (/pixeldrain/i.test(href)) {
-        add('PixelServer', href, 'pixeldrain');
-      } else if (/r2\.cloudflarestorage|r2\.dev/i.test(href)) {
-        add('Cloudflare Storage', href, 'r2');
-      } else if (/storage\.googleapis\.com|drive\.google\.com/i.test(href)) {
-        add('Google Storage', href, 'google');
-      }
-    }
-
-    // JavaScript PixelDrain variables.
-    const pixelMatches = html.matchAll(
-      /\b(?:var|let|const)\s+pxl\s*=\s*["']([^"']+)["']/gi
-    );
-
-    for (const match of pixelMatches) {
-      add('PixelServer', match[1], 'pixeldrain');
-    }
-
-    // Public URLs embedded in scripts.
-    const directMatches = html.matchAll(
-      /https?:\\?\/\\?\/[^"'\\\s<>]+/gi
-    );
-
-    for (const match of directMatches) {
-      const raw = match[0].replace(/\\\//g, '/');
-
-      if (/pixeldrain/i.test(raw)) {
-        add('PixelServer', raw, 'pixeldrain');
-      } else if (/r2\.cloudflarestorage|r2\.dev/i.test(raw)) {
-        add('Cloudflare Storage', raw, 'r2');
-      } else if (/storage\.googleapis\.com|drive\.google\.com/i.test(raw)) {
-        add('Google Storage', raw, 'google');
-      }
-    }
-
-    // Double Base64 encoded public URLs.
-    const encodedMatches = html.matchAll(
-      /\batob\s*\(\s*atob\s*\(\s*["']([A-Za-z0-9+/=]+)["']\s*\)\s*\)/gi
-    );
-
-    for (const match of encodedMatches) {
-      const decoded = decodeBase64Twice(match[1]);
-
-      if (decoded && /^https?:\/\//i.test(decoded)) {
-        add('Public Direct Link', decoded, 'direct');
-      }
-    }
-
-    return [...results.values()];
+        const twice = Buffer.from(decoded, 'base64').toString('utf8');
+        if (twice.startsWith('http')) return _cleanUrl(twice);
+      } catch (_) {}
+    } catch (_) {}
   }
+
+  // already ?token= in page
+  m = html.match(/href=["']([^"']+\?token=[^"']+)["']/i)
+   || html.match(/(https?:\/\/vcloud\.[a-z]+\/[a-z0-9]+\?token=[^\s"'<>]+)/i);
+  if (m) return _cleanUrl(m[1]);
+
+  return null;
 }
 
-// --------------------------------------------------
-// HELPERS
-// --------------------------------------------------
+function _parseMeta(html, fallbackId) {
+  const meta = { filename: fallbackId };
+  const title = html.match(/<title[^>]*>([^<]{5,250})<\/title>/i);
+  if (title) meta.filename = title[1].trim();
 
-function decodeBase64Twice(value) {
-  try {
-    const first = Buffer.from(value, 'base64').toString('utf8');
-    const second = Buffer.from(first, 'base64').toString('utf8');
+  const hdr = html.match(/card-header[^>]*>\s*([^<\n]{5,250})/i);
+  if (hdr) meta.filename = hdr[1].trim();
 
-    if (/^https?:\/\//i.test(second.trim())) {
-      return second.trim();
+  const size = html.match(/id=["']size["'][^>]*>\s*([^<]+)/i)
+            || html.match(/Size\s*<i[^>]*>\s*([^<]+)/i);
+  if (size) meta.size = size[1].trim();
+
+  const mime = html.match(/MimeType\s*<i[^>]*>\s*([^<]+)/i);
+  if (mime) meta.mimetype = mime[1].trim();
+
+  return meta;
+}
+
+function _parseServers(html) {
+  const links = [];
+  const seen  = new Set();
+
+  const push = (label, rawUrl, server) => {
+    const url = _cleanUrl(rawUrl);
+    if (!url || !url.startsWith('http') || seen.has(url)) return;
+    if (/r2\.cloudflarestorage\.com/i.test(url) && !_isCompleteSignedUrl(url)) {
+      console.warn('[vcloud] skip incomplete R2:', url.slice(0, 80));
+      return;
     }
-
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function decodeEntities(value) {
-  return String(value || '')
-    .replace(/&amp;/gi, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&#x27;/gi, "'")
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&#(\d+);/g, (_, n) =>
-      String.fromCharCode(Number(n))
-    )
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) =>
-      String.fromCharCode(parseInt(n, 16))
-    );
-}
-
-function detectMime(filename) {
-  const ext = String(filename || '')
-    .split('.')
-    .pop()
-    .toLowerCase();
-
-  const types = {
-    mkv: 'video/x-matroska',
-    mp4: 'video/mp4',
-    avi: 'video/x-msvideo',
-    webm: 'video/webm',
-    mov: 'video/quicktime',
-    m3u8: 'application/vnd.apple.mpegurl',
-    mpd: 'application/dash+xml',
-    mp3: 'audio/mpeg',
-    zip: 'application/zip',
-    rar: 'application/vnd.rar',
-    pdf: 'application/pdf'
+    if (/vcloud\.|bit\.ly|t\.me|googleapis|fontawesome|bootstrap|google\.com\/search/i.test(url)
+        && !/r2\.cloudflare|pixeldrain|workers\.dev/i.test(url)) {
+      return;
+    }
+    seen.add(url);
+    links.push({ label, url, server, bypassed: true });
   };
 
-  return types[ext] || 'application/octet-stream';
+  // ── Labelled <a> buttons ────────────────────────────────────────────
+  const aRe = /<a\s[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = aRe.exec(html)) !== null) {
+    const href = _cleanUrl(m[1]);
+    const text = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+    let label = null;
+    const lm = text.match(/Download\s*\[([^\]]+)\]/i);
+    if (lm) label = lm[1].trim();
+    else if (/Download/i.test(text) && /r2\.|pixeldrain|workers/i.test(href)) {
+      label = _labelFromUrl(href);
+    } else {
+      continue;
+    }
+
+    push(label, href, _guessServer(href));
+
+    // pixeldrain page → API direct
+    const pxlId = href.match(/pixeldrain\.(?:com|dev|net)\/u\/([a-zA-Z0-9]+)/i);
+    if (pxlId) {
+      push('PixelDrain Direct', `https://pixeldrain.com/api/file/${pxlId[1]}?download`, 'pixeldrain');
+    }
+  }
+
+  // ── var pxl = "https://pixeldrain..." (overrides href — real link) ──
+  const pxlVar = html.match(/var\s+pxl\s*=\s*["'](https?:\/\/pixeldrain[^"']+)["']/i);
+  if (pxlVar) {
+    push('PixelServer', pxlVar[1], 'pixeldrain');
+    const id = pxlVar[1].match(/\/u\/([a-zA-Z0-9]+)/i);
+    if (id) {
+      push('PixelDrain Direct', `https://pixeldrain.com/api/file/${id[1]}?download`, 'pixeldrain');
+    }
+  }
+
+  // ── Full R2 signed URLs anywhere ────────────────────────────────────
+  const r2Re = /https:\/\/[a-z0-9]+\.r2\.cloudflarestorage\.com\/[^\s"'<>]+/gi;
+  while ((m = r2Re.exec(html)) !== null) {
+    const u = _cleanUrl(m[0]);
+    if (_isCompleteSignedUrl(u)) push(_labelFromUrl(u), u, 'r2');
+  }
+
+  // ── workers.dev direct ──────────────────────────────────────────────
+  const wRe = /https:\/\/[a-z0-9.-]+\.workers\.dev\/[^\s"'<>]+/gi;
+  while ((m = wRe.exec(html)) !== null) {
+    push('Workers Direct', _cleanUrl(m[0]), 'workers');
+  }
+
+  // ── var url = 'https://....workers.dev/...' ─────────────────────────
+  const varUrl = html.match(/var\s+url\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
+  if (varUrl && /workers\.dev|r2\.cloudflare/i.test(varUrl[1])) {
+    push(_labelFromUrl(varUrl[1]), varUrl[1], _guessServer(varUrl[1]));
+  }
+
+  return links;
+}
+
+function _guessServer(url) {
+  const u = (url || '').toLowerCase();
+  if (u.includes('r2.cloudflarestorage') || u.includes('r2.dev')) return 'r2';
+  if (u.includes('pixeldrain')) return 'pixeldrain';
+  if (u.includes('workers.dev')) return 'workers';
+  return 'direct';
+}
+
+function _labelFromUrl(url) {
+  const u = (url || '').toLowerCase();
+  if (u.includes('hub2/') || u.includes('fsl')) return 'FSLv2 Server';
+  if (u.includes('r2.cloudflare')) return 'FSLv2 Server';
+  if (u.includes('pixeldrain') && u.includes('/api/file/')) return 'PixelDrain Direct';
+  if (u.includes('pixeldrain')) return 'PixelServer';
+  if (u.includes('workers.dev')) return 'Workers Direct';
+  return 'Direct Server';
+}
+
+function _priority(server) {
+  return { r2: 0, workers: 1, pixeldrain: 2, direct: 10 }[server] ?? 20;
 }
 
 module.exports = new VCloud();
