@@ -1,180 +1,15 @@
+
 'use strict';
 
 const BaseSite = require('../site-base');
-const path = require('path');
-const os = require('os');
-const fs = require('fs');
+const { rawGet, CookieJar } = require('../http');
 
 const ALLOWED_DOMAINS = ['vcloud.my'];
 
-// Do NOT pass this to the browser path — patchright docs say custom UA leaks.
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
   'AppleWebKit/537.36 (KHTML, like Gecko) ' +
   'Chrome/124.0.0.0 Safari/537.36';
-
-// --------------------------------------------------
-// CLOUDFLARE TRANSPORT
-// --------------------------------------------------
-
-function isChallenge(status, headers, body) {
-  if (status !== 403 && status !== 503) return false;
-
-  const h = headers || {};
-
-  if (h['cf-mitigated'] === 'challenge') return true;
-  if (h['cf-chl-out'] || h['cf-chl-bypass']) return true;
-
-  return /Just a moment|challenge-platform|cf-chl-|Enable JavaScript and cookies|Attention Required/i.test(
-    String(body || '')
-  );
-}
-
-function normalizeHeaders(raw) {
-  const out = {};
-  if (!raw) return out;
-
-  for (const [k, v] of Object.entries(raw)) {
-    out[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
-  }
-
-  return out;
-}
-
-// Fast path: curl-impersonate via impers. No JS execution.
-// Solves TLS/JA3 fingerprint blocks; if CF still serves the challenge, returns null.
-async function impersFetch(url, opts = {}) {
-  let impers;
-
-  try {
-    impers = require('impers');
-  } catch {
-    return null; // not installed, skip fast path
-  }
-
-  try {
-    const resp = await impers.get(url, {
-      impersonate: 'chrome',
-      headers: {
-        Accept:
-          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Upgrade-Insecure-Requests': '1',
-        ...(opts.headers || {})
-      },
-      timeout: opts.timeout || 30000,
-      followRedirect: true,
-      maxRedirects: opts.maxRedirects || 8
-    });
-
-    const body = await resp.text();
-    const headers = normalizeHeaders(resp.headers);
-
-    return {
-      status: resp.status,
-      headers,
-      body,
-      finalUrl: resp.url || url,
-      source: 'impers'
-    };
-  } catch {
-    return null;
-  }
-}
-
-// Slow path: real Chrome via patchright. Executes the JS challenge.
-async function patchrightFetch(url, opts = {}) {
-  let chromium;
-
-  try {
-    ({ chromium } = require('patchright'));
-  } catch (err) {
-    throw new Error(
-      'V-Cloud: Cloudflare challenge requires patchright. ' +
-      'Install it with: npm i patchright && npx patchright install chrome'
-    );
-  }
-
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vcloud-'));
-
-  let context;
-
-  try {
-    context = await chromium.launchPersistentContext(userDataDir, {
-      channel: 'chrome',
-      headless: process.env.VCLOUD_HEADLESS !== '0',
-      viewport: null,
-      // Patchright docs: do NOT add custom headers or userAgent here.
-      timeout: opts.timeout || 45000
-    });
-
-    const page = await context.newPage();
-
-    const response = await page.goto(url, {
-      waitUntil: 'domcontentloaded',
-      timeout: opts.timeout || 45000
-    });
-
-    // Give the challenge JS time to clear. Title/body markers disappear on success.
-    await page
-      .waitForFunction(
-        () => {
-          const title = document.title || '';
-          const text = document.body ? document.body.innerText : '';
-
-          return (
-            !/Just a moment/i.test(title) &&
-            !/Enable JavaScript and cookies/i.test(text) &&
-            !/challenge-platform/i.test(document.documentElement.innerHTML)
-          );
-        },
-        { timeout: 45000 }
-      )
-      .catch(() => {});
-
-    const body = await page.content();
-    const finalUrl = page.url();
-
-    const headers = response
-      ? normalizeHeaders(response.headers())
-      : {};
-
-    const cookies = await context.cookies();
-
-    return {
-      status: response ? response.status() : 200,
-      headers,
-      body,
-      finalUrl,
-      cookies,
-      source: 'patchright'
-    };
-  } finally {
-    if (context) {
-      await context.close().catch(() => {});
-    }
-
-    // Clean temp profile.
-    try {
-      fs.rmSync(userDataDir, { recursive: true, force: true });
-    } catch {}
-  }
-}
-
-// Main transport: try impers, fall back to patchright on challenge.
-async function cloudflareFetch(url, opts = {}) {
-  const fast = await impersFetch(url, opts);
-
-  if (fast && !isChallenge(fast.status, fast.headers, fast.body)) {
-    return fast;
-  }
-
-  return patchrightFetch(url, opts);
-}
-
-// --------------------------------------------------
-// SITE MODULE
-// --------------------------------------------------
 
 class VCloud extends BaseSite {
   constructor() {
@@ -182,7 +17,7 @@ class VCloud extends BaseSite {
 
     this.name = 'V-Cloud';
     this.id = 'vcloud';
-    this.version = '3.0.0';
+    this.version = '2.0.0';
     this.domains = ALLOWED_DOMAINS;
   }
 
@@ -205,9 +40,9 @@ class VCloud extends BaseSite {
 
     const hostname = parsed.hostname.toLowerCase();
 
-    const allowed = this.domains.some(
-      domain =>
-        hostname === domain || hostname.endsWith('.' + domain)
+    const allowed = this.domains.some(domain =>
+      hostname === domain ||
+      hostname.endsWith('.' + domain)
     );
 
     if (!allowed) {
@@ -258,34 +93,38 @@ class VCloud extends BaseSite {
 
   async bypass(url) {
     const { fileId, host, origin } = this.extract(url);
+    const jar = new CookieJar();
 
     const headers = {
-      Accept:
+      'Accept':
         'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'en-US,en;q=0.9',
       'Upgrade-Insecure-Requests': '1',
       'Cache-Control': 'no-cache'
     };
 
-    // Warm-up: homepage request. Not fatal if it fails.
+    // First request: obtain normal site session cookies.
     try {
-      await cloudflareFetch(`${origin}/`, {
-        headers,
-        timeout: 20000,
-        maxRedirects: 5
+      await rawGet(`${origin}/`, {
+        jar,
+        ua: USER_AGENT,
+        timeout: 12000,
+        maxRedirects: 5,
+        headers
       });
     } catch (error) {
       console.warn('[vcloud] Homepage request:', error.message);
     }
 
-    // Main page via Cloudflare transport.
-    const page = await cloudflareFetch(url, {
-      headers: {
-        ...headers,
-        Referer: `${origin}/`
-      },
-      timeout: 45000,
-      maxRedirects: 8
+    // Second request: retrieve the shared file page.
+    const page = await rawGet(url, {
+      jar,
+      ua: USER_AGENT,
+      referer: `${origin}/`,
+      timeout: 25000,
+      maxRedirects: 8,
+      maxBodyBytes: 5 * 1024 * 1024,
+      headers
     });
 
     const html = String(page.body || '');
@@ -297,7 +136,6 @@ class VCloud extends BaseSite {
 
     if (page.status === 403) {
       const responseHeaders = page.headers || {};
-
       const snippet = html
         .replace(/<script[\s\S]*?<\/script>/gi, '')
         .replace(/<style[\s\S]*?<\/style>/gi, '')
@@ -306,9 +144,15 @@ class VCloud extends BaseSite {
         .trim()
         .slice(0, 300);
 
-      const reason = isChallenge(page.status, responseHeaders, html)
-        ? 'Cloudflare challenge did not clear'
-        : 'Server denied the request';
+      const isCloudflare =
+        Boolean(responseHeaders['cf-ray']) ||
+        /cloudflare|cf-chl-|challenge-platform/i.test(html);
+
+      const reason = isCloudflare
+        ? 'Cloudflare access restriction'
+        : /captcha|verify you are human/i.test(html)
+          ? 'Verification required'
+          : 'Server denied the request';
 
       throw new Error(
         `V-Cloud: HTTP 403 — ${reason}. ` +
@@ -319,6 +163,10 @@ class VCloud extends BaseSite {
 
     if (page.status >= 400) {
       throw new Error(`V-Cloud: HTTP ${page.status}`);
+    }
+
+    if (page.skipped) {
+      throw new Error('V-Cloud: Response exceeded size limit');
     }
 
     if (!html || !this.validate(html).valid) {
@@ -340,10 +188,7 @@ class VCloud extends BaseSite {
       share_url: url,
       final_url: finalUrl,
       server_count: servers.length,
-      method:
-        page.source === 'patchright'
-          ? 'browser-challenge-bypass'
-          : 'impers-tls-impersonation'
+      method: 'public-page-extraction'
     });
   }
 
@@ -446,13 +291,9 @@ class VCloud extends BaseSite {
         add('PixelServer', href, 'pixeldrain');
       } else if (/pixeldrain/i.test(href)) {
         add('PixelServer', href, 'pixeldrain');
-      } else if (
-        /r2\.cloudflarestorage|r2\.dev/i.test(href)
-      ) {
+      } else if (/r2\.cloudflarestorage|r2\.dev/i.test(href)) {
         add('Cloudflare Storage', href, 'r2');
-      } else if (
-        /storage\.googleapis\.com|drive\.google\.com/i.test(href)
-      ) {
+      } else if (/storage\.googleapis\.com|drive\.google\.com/i.test(href)) {
         add('Google Storage', href, 'google');
       }
     }
@@ -478,9 +319,7 @@ class VCloud extends BaseSite {
         add('PixelServer', raw, 'pixeldrain');
       } else if (/r2\.cloudflarestorage|r2\.dev/i.test(raw)) {
         add('Cloudflare Storage', raw, 'r2');
-      } else if (
-        /storage\.googleapis\.com|drive\.google\.com/i.test(raw)
-      ) {
+      } else if (/storage\.googleapis\.com|drive\.google\.com/i.test(raw)) {
         add('Google Storage', raw, 'google');
       }
     }
