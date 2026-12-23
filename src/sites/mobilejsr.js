@@ -1,4 +1,3 @@
-
 'use strict';
 
 const BaseSite = require('../site-base');
@@ -7,480 +6,367 @@ const { rawGet, CookieJar } = require('../http');
 class MobileJSR extends BaseSite {
   constructor() {
     super();
-
-    this.name = 'MobileJSR';
-    this.id = 'mobilejsr';
-    this.version = '2.1.0';
-
+    this.name    = 'MobileJSR';
+    this.id      = 'mobilejsr';
+    this.version = '2.0.0';
     this.domains = [
-      'mobilejsr.best',
-      'mobilejsr.me',
+      'mobilejsr.best', 'mobilejsr.me',
       'mobilejsr.com',
       'mobilejsr.in',
-      'mobilejsr.click'
+      'mobilejsr.click',
     ];
-
-    this.timeout = 20000;
   }
 
   extract(url) {
-    let parsed;
-
-    try {
-      parsed = new URL(url);
-    } catch {
-      throw new Error('MobileJSR: invalid URL');
-    }
-
-    if (!this.domains.includes(parsed.hostname)) {
-      throw new Error('MobileJSR: unsupported domain');
-    }
-
-    const match = parsed.pathname.match(
-      /\/(?:view\/)?([a-zA-Z0-9_-]+)\/?$/
-    );
-
-    if (!match) {
-      throw new Error('MobileJSR: cannot extract post slug');
-    }
-
-    return {
-      slug: match[1],
-      host: parsed.hostname,
-      origin: parsed.origin
-    };
+    const u     = new URL(url);
+    const match = u.pathname.match(/\/(?:view\/)?([a-zA-Z0-9_-]+)\/?$/);
+    if (!match) throw new Error('MobileJSR: cannot extract post slug');
+    return { slug: match[1], host: u.hostname };
   }
 
   validate(html) {
-    const source = String(html || '').toLowerCase();
-
     return {
-      valid:
-        source.includes('entry-content') ||
-        source.includes('entry-title') ||
-        source.includes('download') ||
-        source.includes('mobilejsr'),
-
-      reason: 'MobileJSR page structure not recognized'
+      valid : html.includes('encoded') || html.includes('base64') ||
+              html.includes('fastdl')  || html.includes('mcloud')  ||
+              html.includes('filebee') || html.includes('hubcloud') ||
+              html.includes('gdflix')  || html.includes('entry-content'),
+      reason: 'Missing MobileJSR structure',
     };
   }
 
   async bypass(url) {
-    const { slug, host, origin } = this.extract(url);
+    const { slug, host } = this.extract(url);
     const jar = new CookieJar();
 
-    const headers = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
-
-      'Accept':
-        'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-
-      'Accept-Language': 'en-US,en;q=0.9',
-      'Cache-Control': 'no-cache',
-      'Referer': origin + '/'
-    };
-
-    // Fetch the requested public page.
-    let response;
-
+    // ── Stage 1: Pre-warm cookies via homepage ────────────────────────
     try {
-      response = await rawGet(url, {
+      await rawGet(`https://${host}/`, {
         jar,
-        headers,
-        timeout: this.timeout
+        headers: _cfHeaders(host, null),
+        timeout: 12000,
       });
-    } catch (error) {
-      throw new Error(
-        `MobileJSR: page request failed: ${error.message}`
-      );
+    } catch (_) {}
+
+    // ── Stage 2: Try multiple URL variants + UAs ──────────────────────
+    const tryUrls = [
+      `https://${host}/${slug}/`,
+      `https://${host}/${slug}`,
+      url,
+    ];
+
+    // Also try alternate domains
+    const altHosts = this.domains.filter(h => h !== host);
+    for (const ah of altHosts) {
+      tryUrls.push(`https://${ah}/${slug}/`);
+      tryUrls.push(`https://${ah}/${slug}`);
     }
 
-    if (!response) {
-      throw new Error('MobileJSR: empty HTTP response');
-    }
+    const UAS = [
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15',
+    ];
 
-    if (response.status !== 200) {
-      throw new Error(
-        `MobileJSR: HTTP ${response.status}`
-      );
-    }
+    let page = null, lastErr = null;
 
-    const html = String(response.body || '');
+    for (const tryUrl of tryUrls) {
+      for (const ua of UAS) {
+        try {
+          const tryHost = new URL(tryUrl).hostname;
+          page = await rawGet(tryUrl, {
+            jar,
+            headers : _cfHeaders(tryHost, ua),
+            timeout : 20000,
+          });
 
-    if (!html || html.length < 100) {
-      throw new Error('MobileJSR: empty or incomplete page');
-    }
+          if (page.status === 200 && page.body && page.body.length > 1000) {
+            console.log(`[mobilejsr] hit: ${tryUrl} ua=${ua.slice(0, 40)}...`);
+            goto_parse: break;
+          }
 
-    // Do not treat access challenges as actual page content.
-    if (
-      /cf-browser-verification|challenge-platform|just a moment/i
-        .test(html)
-    ) {
-      throw new Error(
-        'MobileJSR: access challenge returned; normal page unavailable'
-      );
-    }
+          if (page.status === 200 && page.body && page.body.length > 200) {
+            // maybe CF challenge page
+            if (!page.body.includes('cf-browser-verification') &&
+                !page.body.includes('challenge-platform') &&
+                !page.body.includes('Ray ID')) {
+              goto_parse: break;
+            }
+          }
 
-    const validation = this.validate(html);
-
-    if (!validation.valid) {
-      console.warn(
-        '[mobilejsr] Unexpected HTML:',
-        html.slice(0, 1000)
-      );
-    }
-
-    // Parse publicly exposed links.
-    const servers = extractLinks(html, origin);
-
-    const meta = parseMeta(html, slug);
-
-    if (!servers.length) {
-      console.error('[mobilejsr] Diagnostic:', {
-        host,
-        slug,
-        status: response.status,
-        htmlLength: html.length,
-        title: meta.title || null,
-        hasDownloadText: /download/i.test(html),
-        hasEntryContent: /entry-content/i.test(html),
-        hasIframe: /<iframe/i.test(html),
-        hasScript: /<script/i.test(html),
-        snippet: html.slice(0, 1500)
-      });
-
-      throw new Error(
-        'MobileJSR: no publicly exposed download links found; inspect HTML diagnostic'
-      );
-    }
-
-    servers.sort(
-      (a, b) => priority(a.server) - priority(b.server)
-    );
-
-    console.log(
-      `[mobilejsr] ${servers.length} public links parsed for ${slug}`
-    );
-
-    return this._result(slug, meta, servers);
-  }
-}
-
-app.get('/debug/mobilejsr', async (req, res) => {
-  try {
-    const target = req.query.url;
-
-    if (!target) {
-      return res.status(400).json({
-        success: false,
-        error: 'Missing url'
-      });
-    }
-
-    const parsed = new URL(target);
-
-    if (
-      !['mobilejsr.me', 'mobilejsr.best',
-         'mobilejsr.com', 'mobilejsr.in',
-         'mobilejsr.click'].includes(parsed.hostname)
-    ) {
-      return res.status(400).json({
-        success: false,
-        error: 'Unsupported domain'
-      });
-    }
-
-    const { rawGet } = require('./src/http');
-
-    const response = await rawGet(target, {
-      timeout: 15000,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml'
+          lastErr = new Error(`MobileJSR: HTTP ${page.status} from ${tryUrl}`);
+          page    = null;
+        } catch (e) {
+          lastErr = e;
+          page    = null;
+        }
       }
-    });
+      if (page) break;
+    }
 
-    const html = String(response.body || '');
+    // workaround: labeled break doesn't work in JS — restructure
+    page = await _fetchWithRetry(tryUrls, UAS, jar);
 
-    return res.json({
-      success: true,
-      status: response.status,
-      htmlLength: html.length,
-      title: (html.match(/<title[^>]*>(.*?)<\/title>/is) || [])[1] || null,
-      indicators: {
-        scripts: (html.match(/<script/gi) || []).length,
-        anchors: (html.match(/<a\b/gi) || []).length,
-        iframes: (html.match(/<iframe/gi) || []).length,
-        forms: (html.match(/<form/gi) || []).length,
-        downloadText: /download/i.test(html),
-        challenge: /challenge-platform|just a moment/i.test(html)
-      },
-      htmlPreview: html.slice(0, 5000)
-    });
+    if (!page) throw lastErr || new Error('MobileJSR: all attempts failed');
+    if (page.status >= 400) throw new Error(`MobileJSR: HTTP ${page.status}`);
 
-  } catch (error) {
-    return res.status(500).json({
-      success: false,
-      error: error.message
-    });
+    const html = page.body || '';
+
+    // CF challenge check
+    if (html.includes('cf-browser-verification') ||
+        html.includes('challenge-platform')       ||
+        html.includes('Just a moment')) {
+      throw new Error('MobileJSR: Cloudflare challenge — residential proxy needed');
+    }
+
+    // ── Stage 3: Extract links ────────────────────────────────────────
+    const servers = _extractFromBase64(html) || _extractDirect(html);
+
+    if (!servers || servers.length === 0) {
+      console.error('[mobilejsr] snippet:', html.slice(0, 2000));
+      throw new Error('MobileJSR: no download links found');
+    }
+
+    const meta = _parseMeta(html, slug);
+
+    // ── Stage 4: Chain known plugins ─────────────────────────────────
+    const finalServers = [];
+    const seen         = new Set();
+
+    for (const link of servers) {
+      try {
+        const chained = await _chainLink(link);
+        for (const s of chained) {
+          if (!s.url || seen.has(s.url)) continue;
+          seen.add(s.url);
+          finalServers.push(s);
+        }
+      } catch (e) {
+        console.warn(`[mobilejsr] chain [${link.server}]: ${e.message}`);
+        if (!seen.has(link.url)) {
+          seen.add(link.url);
+          finalServers.push({ ...link, bypassed: false, via: 'mobilejsr-fallback' });
+        }
+      }
+    }
+
+    const result = finalServers.length > 0 ? finalServers : servers;
+    result.sort((a, b) => _priority(a.server) - _priority(b.server));
+
+    return this._result(slug, meta, result);
   }
-});
-
-// --------------------------------------------------
-// HTML ENTITY DECODING
-// --------------------------------------------------
-
-function decodeHTML(value) {
-  return String(value || '')
-    .replace(/&amp;/gi, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&#(\d+);/g, (_, n) =>
-      String.fromCodePoint(Number(n))
-    )
-    .replace(/&#x([a-f0-9]+);/gi, (_, n) =>
-      String.fromCodePoint(parseInt(n, 16))
-    );
 }
 
-// --------------------------------------------------
-// SERVER DETECTION
-// --------------------------------------------------
+// ── Fetch with retry across URL+UA combos ────────────────────────────────
 
-function identifyServer(url) {
-  let hostname;
+async function _fetchWithRetry(urls, uas, jar) {
+  for (const tryUrl of urls) {
+    for (const ua of uas) {
+      try {
+        const tryHost = new URL(tryUrl).hostname;
+        const r = await rawGet(tryUrl, {
+          jar,
+          headers : _cfHeaders(tryHost, ua),
+          timeout : 20000,
+        });
 
-  try {
-    hostname = new URL(url).hostname.toLowerCase();
-  } catch {
-    return null;
+        if (r.status === 200 && r.body && r.body.length > 500 &&
+            !r.body.includes('cf-browser-verification') &&
+            !r.body.includes('Just a moment')) {
+          return r;
+        }
+
+        // 403/429 — try next UA
+        if (r.status === 403 || r.status === 429) continue;
+
+        // Any other 4xx/5xx — skip this URL
+        if (r.status >= 400) break;
+
+      } catch (_) {
+        continue;
+      }
+    }
   }
-
-  const rules = [
-    ['fastdl', /fastdl\./],
-    ['mcloud', /mcloud\./],
-    ['mdrive', /m-drive\./],
-    ['filebee', /filebee\./],
-    ['gofile', /gofile\.io/],
-    ['pixeldrain', /pixeldrain\./],
-    ['hubcloud', /hubcloud\./],
-    ['gdflix', /gdflix/],
-    ['hubdrive', /hubdrive/],
-    ['multicloud', /multicloudlinks/],
-    ['drivehub', /drivehub/],
-    ['streamtape', /streamtape\./],
-    ['voe', /voe\.sx/],
-    ['vikingfile', /vikingfile\./],
-    ['buzzheavier', /buzzheavier/],
-    ['fuckingfast', /fuckingfast\.net/],
-    ['mediafire', /mediafire\.com/],
-    ['mega', /mega\.nz/],
-    ['gdrive', /drive\.google\.com/],
-    ['1fichier', /1fichier\.com/]
-  ];
-
-  for (const [server, regex] of rules) {
-    if (regex.test(hostname)) return server;
-  }
-
   return null;
 }
 
-// --------------------------------------------------
-// LINK EXTRACTION
-// --------------------------------------------------
+// ── CF-mimicking headers ──────────────────────────────────────────────────
 
-function extractLinks(html, baseURL) {
-  const links = [];
-  const seen = new Set();
+function _cfHeaders(host, ua) {
+  const userAgent = ua ||
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-  function add(rawURL, customLabel) {
-    if (!rawURL) return;
+  return {
+    'User-Agent'               : userAgent,
+    'Accept'                   : 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+    'Accept-Language'          : 'en-US,en;q=0.9',
+    'Accept-Encoding'          : 'gzip, deflate, br',
+    'Cache-Control'            : 'max-age=0',
+    'Sec-Ch-Ua'                : '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    'Sec-Ch-Ua-Mobile'         : '?0',
+    'Sec-Ch-Ua-Platform'       : '"Windows"',
+    'Sec-Fetch-Dest'           : 'document',
+    'Sec-Fetch-Mode'           : 'navigate',
+    'Sec-Fetch-Site'           : 'none',
+    'Sec-Fetch-User'           : '?1',
+    'Upgrade-Insecure-Requests': '1',
+    'Dnt'                      : '1',
+    'Referer'                  : `https://${host}/`,
+    'Connection'                : 'keep-alive',
+  };
+}
 
-    let url;
+// ── Chain dispatcher ──────────────────────────────────────────────────────
 
-    try {
-      url = new URL(
-        decodeHTML(rawURL.trim()),
-        baseURL
-      ).href;
-    } catch {
-      return;
+async function _chainLink(link) {
+  const CHAINABLE = new Set([
+    'hubcloud', 'hubdrive', 'multicloud', 'drivehub',
+    'gdflix',   'gofile',   'pixeldrain', 'streamtape',
+    'voe',      'fastdl',   'sendnow',    'mcloud',
+  ]);
+
+  if (!CHAINABLE.has(link.server)) {
+    return [{ ...link, bypassed: false, via: 'mobilejsr-direct' }];
+  }
+
+  const plugin = _loadPlugin(link.server);
+  if (!plugin) return [{ ...link, bypassed: false, via: 'mobilejsr-noplugin' }];
+
+  try {
+    const res = await plugin.bypass(link.url);
+    if (res && res.servers && res.servers.length > 0) {
+      return res.servers.map(s => ({
+        ...s,
+        label: `${link.label} → ${s.label || s.server}`,
+        via  : `mobilejsr→${link.server}`,
+      }));
     }
+  } catch (e) {
+    console.warn(`[mobilejsr→${link.server}] ${e.message}`);
+  }
 
-    if (!/^https?:$/.test(new URL(url).protocol)) return;
+  return [{ ...link, bypassed: false, via: 'mobilejsr-chain-failed' }];
+}
 
-    if (seen.has(url)) return;
+// ── Plugin loader ─────────────────────────────────────────────────────────
 
-    const server = identifyServer(url);
+const _cache = {};
+function _loadPlugin(id) {
+  if (_cache[id]) return _cache[id];
+  try { _cache[id] = require(`./${id}`); return _cache[id]; }
+  catch (e) { console.warn(`[mobilejsr] plugin ${id}: ${e.message}`); return null; }
+}
 
-    // Only recognize known public file-host links.
-    if (!server) return;
+// ── base64 decode ─────────────────────────────────────────────────────────
 
+function _extractFromBase64(html) {
+  const b64Match = html.match(/const\s+encoded\s*=\s*["']([A-Za-z0-9+/=]{50,})["']/);
+  if (!b64Match) return null;
+  let decoded;
+  try { decoded = Buffer.from(b64Match[1], 'base64').toString('utf-8'); }
+  catch (_) { return null; }
+  console.log('[mobilejsr] base64 decoded, length:', decoded.length);
+  const links = _parseLinks(decoded);
+  return links.length > 0 ? links : null;
+}
+
+function _extractDirect(html) {
+  const links = _parseLinks(html);
+  return links.length > 0 ? links : null;
+}
+
+// ── Link parser ───────────────────────────────────────────────────────────
+
+function _parseLinks(html) {
+  const links = [], seen = new Set();
+  const push  = (label, url, server) => {
+    if (!url || !url.startsWith('http') || seen.has(url)) return;
     seen.add(url);
+    links.push({ label, url, server });
+  };
 
-    links.push({
-      label: customLabel || labelFor(server),
-      url,
-      server,
-      bypassed: false,
-      via: 'mobilejsr-public-html'
-    });
+  let m;
+
+  const patterns = [
+    [/href=["'](https?:\/\/fastdl\.[a-z]+\/[^"']+)["']/gi,              'G-Direct [Instant]',  'fastdl'    ],
+    [/href=["'](https?:\/\/mcloud\.best\/[^"']+)["']/gi,                 'M-Cloud [Resumable]', 'mcloud'    ],
+    [/href=["'](https?:\/\/m-drive\.[a-z]+\/[^"']+)["']/gi,              'M-Drive [Multi]',     'mdrive'    ],
+    [/href=["'](https?:\/\/filebee\.live\/[^"']+)["']/gi,                'FileBee [G-Drive]',   'filebee'   ],
+    [/href=["'](https?:\/\/gofile\.io\/d\/[^"']+)["']/gi,                'GoFile [Instant]',    'gofile'    ],
+    [/href=["'](https?:\/\/pixeldrain[^"']+)["']/gi,                     'PixelDrain',          'pixeldrain'],
+    [/href=["'](https?:\/\/hubcloud\.[a-z]+\/[^"']+)["']/gi,             'HubCloud',            'hubcloud'  ],
+    [/href=["'](https?:\/\/[^"']*gdflix[^"']+)["']/gi,                   'GDFlix',              'gdflix'    ],
+    [/href=["'](https?:\/\/1fichier\.com\/[^"']+)["']/gi,                '1Fichier [Direct]',   '1fichier'  ],
+    [/href=["'](https?:\/\/vikingfile\.com\/[^"']+)["']/gi,              'VikingFile [Fast]',   'vikingfile' ],
+    [/href=["'](https?:\/\/mega\.nz\/[^"']+)["']/gi,                     'Mega',                'mega'      ],
+    [/href=["'](https?:\/\/drive\.google\.com\/[^"']+)["']/gi,           'Google Drive',        'gdrive'    ],
+    [/href=["'](https?:\/\/[^"']*\.r2\.cloudflarestorage[^"']+)["']/gi, 'Direct Server [R2]',  'r2'        ],
+    [/href=["'](https?:\/\/[^"']*\.r2\.dev\/[^"']+)["']/gi,             'Cloud [R2]',          'r2'        ],
+    [/href=["'](https?:\/\/[^"']*buzzheavier[^"']+)["']/gi,              'BuzzHeavier',         'buzzheavier'],
+    [/href=["'](https?:\/\/fuckingfast\.net\/[^"']+)["']/gi,             'FuckingFast',         'fuckingfast'],
+    [/href=["'](https?:\/\/[^"']*mediafire[^"']+)["']/gi,                'MediaFire',           'mediafire' ],
+    [/href=["'](https?:\/\/[^"']*hubdrive[^"']+)["']/gi,                 'HubDrive',            'hubdrive'  ],
+    [/href=["'](https?:\/\/[^"']*multicloudlinks[^"']+)["']/gi,          'MultiCloud',          'multicloud'],
+    [/href=["'](https?:\/\/[^"']*drivehub[^"']+)["']/gi,                 'DriveHub',            'drivehub'  ],
+    [/href=["'](https?:\/\/streamtape\.[a-z]+\/[^"']+)["']/gi,           'StreamTape',          'streamtape'],
+    [/href=["'](https?:\/\/[^"']*voe\.sx[^"']+)["']/gi,                  'VOE',                 'voe'       ],
+  ];
+
+  for (const [re, label, server] of patterns) {
+    while ((m = re.exec(html)) !== null) push(label, m[1], server);
   }
 
-  // Standard anchor elements.
-  const anchorRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
-
-  let match;
-
-  while ((match = anchorRegex.exec(html)) !== null) {
-    const attributes = match[1];
-    const content = match[2];
-
-    const href = attributes.match(
-      /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i
-    );
-
-    if (!href) continue;
-
-    const rawURL = href[1] || href[2] || href[3];
-
-    const serverName = attributes.match(
-      /data-server-name\s*=\s*["']([^"']+)["']/i
-    );
-
-    const customLabel = serverName
-      ? labelFor(serverName[1].toLowerCase())
-      : null;
-
-    add(rawURL, customLabel);
+  // vegadrive buttons
+  const vgRe = /href=["']([^"']+)["'][^>]*data-server-name=["']([^"']+)["']/gi;
+  while ((m = vgRe.exec(html)) !== null) {
+    push(_guessLabel(m[2]), m[1], m[2]);
   }
-
-  // Public iframe source URLs.
-  const iframeRegex = /<iframe\b([^>]*)>/gi;
-
-  while ((match = iframeRegex.exec(html)) !== null) {
-    const src = match[1].match(
-      /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i
-    );
-
-    if (src) add(src[1] || src[2]);
-  }
-
-  // Public data-href and data-url attributes.
-  const dataRegex =
-    /\bdata-(?:href|url)\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
-
-  while ((match = dataRegex.exec(html)) !== null) {
-    add(match[1] || match[2]);
+  const vgRe2 = /data-server-name=["']([^"']+)["'][^>]*href=["']([^"']+)["']/gi;
+  while ((m = vgRe2.exec(html)) !== null) {
+    push(_guessLabel(m[1]), m[2], m[1]);
   }
 
   return links;
 }
 
-// --------------------------------------------------
-// LABELS
-// --------------------------------------------------
-
-function labelFor(server) {
-  const labels = {
-    fastdl: 'G-Direct',
-    mcloud: 'M-Cloud',
-    mdrive: 'M-Drive',
-    filebee: 'FileBee',
-    gofile: 'GoFile',
-    pixeldrain: 'PixelDrain',
-    hubcloud: 'HubCloud',
-    gdflix: 'GDFlix',
-    hubdrive: 'HubDrive',
-    multicloud: 'MultiCloud',
-    drivehub: 'DriveHub',
-    streamtape: 'StreamTape',
-    voe: 'VOE',
-    vikingfile: 'VikingFile',
+function _guessLabel(server) {
+  const map = {
+    pixeldrain : 'PixelDrain',
+    telegram   : 'Telegram',
+    skydrop    : 'SkyDrop',
+    one_click  : 'One Click',
+    vikingfile : 'VikingFile [Fast]',
     buzzheavier: 'BuzzHeavier',
-    fuckingfast: 'FuckingFast',
-    mediafire: 'MediaFire',
-    mega: 'Mega',
-    gdrive: 'Google Drive',
-    '1fichier': '1Fichier'
+    gofile     : 'GoFile [Instant]',
   };
-
-  return labels[server] || server;
+  return map[server] || server;
 }
 
-// --------------------------------------------------
-// METADATA
-// --------------------------------------------------
-
-function parseMeta(html, fallbackId) {
-  const meta = {
-    filename: fallbackId
-  };
-
-  const patterns = [
-    /<h1\b[^>]*class=["'][^"']*entry-title[^"']*["'][^>]*>([\s\S]*?)<\/h1>/i,
-    /<title[^>]*>([\s\S]*?)<\/title>/i,
-    /<meta\b[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']/i
-  ];
-
-  for (const regex of patterns) {
-    const match = html.match(regex);
-
-    if (match) {
-      const title = decodeHTML(
-        match[1].replace(/<[^>]+>/g, ' ')
-      ).replace(/\s+/g, ' ').trim();
-
-      if (title.length > 2) {
-        meta.title = title;
-        break;
-      }
-    }
-  }
-
-  const description = html.match(
-    /<meta\b[^>]*name=["']description["'][^>]*content=["']([^"']+)/i
-  );
-
-  if (description) {
-    meta.description = decodeHTML(description[1]);
-  }
-
+function _parseMeta(html, fallbackId) {
+  const meta  = { filename: fallbackId };
+  const title = html.match(/<h1[^>]*class=["'][^"']*entry-title[^"']*["'][^>]*>([^<]{5,300})<\/h1>/i)
+             || html.match(/<title[^>]*>([^<]{5,200})<\/title>/i);
+  if (title) meta.title = title[1].trim().replace(/\s*[-|]\s*[^-|]+$/, '').trim();
   return meta;
 }
 
-// --------------------------------------------------
-// PRIORITY
-// --------------------------------------------------
-
-function priority(server) {
-  const order = {
-    fastdl: 1,
-    pixeldrain: 2,
-    gofile: 3,
-    gdflix: 4,
-    hubcloud: 5,
-    hubdrive: 6,
-    multicloud: 7,
-    drivehub: 8,
-    mcloud: 9,
-    gdrive: 10,
-    mega: 11,
-    mediafire: 12,
-    streamtape: 13,
-    voe: 14,
-    '1fichier': 15,
-    vikingfile: 16,
-    buzzheavier: 17,
-    fuckingfast: 18
+function _priority(server) {
+  const p = {
+    r2: 0, cdn: 0,
+    fastdl: 1, pixeldrain: 2,
+    gofile: 3, gdflix: 4,
+    hubcloud: 5, hubdrive: 6,
+    multicloud: 7, drivehub: 8,
+    mcloud: 9, gdrive: 10,
+    mega: 11, mediafire: 12,
+    streamtape: 13, voe: 14,
+    '1fichier': 15, vikingfile: 16,
+    buzzheavier: 17, fuckingfast: 18,
+    direct: 50,
   };
-
-  return order[server] ?? 50;
+  return p[server] ?? 30;
 }
 
 module.exports = new MobileJSR();
-
