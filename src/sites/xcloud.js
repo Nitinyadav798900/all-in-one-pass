@@ -20,7 +20,7 @@ class XCloud extends BaseSite {
     this.id      = 'xcloud';
     this.version = '1.2.0';
     this.domains = [
-      'xcloud1.space', 'xcloud1.sbs', 'xcloud1.asia',
+      'xcloud1.space', 'xcloud1.sbs', 'xcloud1.asia', 'zcloud.lat',
       'xcloud.space', 'xcloud.sbs', 'xcloud.asia',
       'new13.xcloud.asia', 'xcloud.ink', 'xcloud.vip',
       'xcloud.my', 'xcloud.lol', 'xcloud.club',
