@@ -167,6 +167,66 @@ class MobileJSR extends BaseSite {
   }
 }
 
+app.get('/debug/mobilejsr', async (req, res) => {
+  try {
+    const target = req.query.url;
+
+    if (!target) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing url'
+      });
+    }
+
+    const parsed = new URL(target);
+
+    if (
+      !['mobilejsr.me', 'mobilejsr.best',
+         'mobilejsr.com', 'mobilejsr.in',
+         'mobilejsr.click'].includes(parsed.hostname)
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Unsupported domain'
+      });
+    }
+
+    const { rawGet } = require('./src/http');
+
+    const response = await rawGet(target, {
+      timeout: 15000,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml'
+      }
+    });
+
+    const html = String(response.body || '');
+
+    return res.json({
+      success: true,
+      status: response.status,
+      htmlLength: html.length,
+      title: (html.match(/<title[^>]*>(.*?)<\/title>/is) || [])[1] || null,
+      indicators: {
+        scripts: (html.match(/<script/gi) || []).length,
+        anchors: (html.match(/<a\b/gi) || []).length,
+        iframes: (html.match(/<iframe/gi) || []).length,
+        forms: (html.match(/<form/gi) || []).length,
+        downloadText: /download/i.test(html),
+        challenge: /challenge-platform|just a moment/i.test(html)
+      },
+      htmlPreview: html.slice(0, 5000)
+    });
+
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      error: error.message
+    });
+  }
+});
+
 // --------------------------------------------------
 // HTML ENTITY DECODING
 // --------------------------------------------------
@@ -424,64 +484,3 @@ function priority(server) {
 
 module.exports = new MobileJSR();
 
-
-
-app.get('/debug/mobilejsr', async (req, res) => {
-  try {
-    const target = req.query.url;
-
-    if (!target) {
-      return res.status(400).json({
-        success: false,
-        error: 'Missing url'
-      });
-    }
-
-    const parsed = new URL(target);
-
-    if (
-      !['mobilejsr.me', 'mobilejsr.best',
-         'mobilejsr.com', 'mobilejsr.in',
-         'mobilejsr.click'].includes(parsed.hostname)
-    ) {
-      return res.status(400).json({
-        success: false,
-        error: 'Unsupported domain'
-      });
-    }
-
-    const { rawGet } = require('./src/http');
-
-    const response = await rawGet(target, {
-      timeout: 15000,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml'
-      }
-    });
-
-    const html = String(response.body || '');
-
-    return res.json({
-      success: true,
-      status: response.status,
-      htmlLength: html.length,
-      title: (html.match(/<title[^>]*>(.*?)<\/title>/is) || [])[1] || null,
-      indicators: {
-        scripts: (html.match(/<script/gi) || []).length,
-        anchors: (html.match(/<a\b/gi) || []).length,
-        iframes: (html.match(/<iframe/gi) || []).length,
-        forms: (html.match(/<form/gi) || []).length,
-        downloadText: /download/i.test(html),
-        challenge: /challenge-platform|just a moment/i.test(html)
-      },
-      htmlPreview: html.slice(0, 5000)
-    });
-
-  } catch (error) {
-    return res.status(500).json({
-      success: false,
-      error: error.message
-    });
-  }
-});
