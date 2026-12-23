@@ -11,6 +11,7 @@ const MIRROR_HOSTS = [
   'xcloud.space',
   'xcloud.sbs',
   'xcloud.asia',
+  'zcloud.lat',
 ];
 
 class XCloud extends BaseSite {
