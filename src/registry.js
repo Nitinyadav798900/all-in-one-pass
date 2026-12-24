@@ -30,7 +30,7 @@ const SITE_FILES = [
   'vegacity.js',
   'vcloud.js',
   'xcloud.js',
-  'FileBee.js',
+  'fileBee.js',
 ];
 
 class SiteRegistry {
