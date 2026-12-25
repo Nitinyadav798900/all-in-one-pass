@@ -12,7 +12,7 @@ class GDFlix extends BaseSite {
     this.version = '5.2.0';
     this.domains = [
       'gdflix.io',
-      'new1.gdflix.io',  'new2.gdflix.io',  'new3.gdflix.io',
+      'new1.gdflix.io',  'new2.gdflix.io',  'new3.gdflix.io', 'gdflix.cptn5dwrip.workers.dev',
       'new4.gdflix.io',  'new5.gdflix.io',  'new6.gdflix.io',
       'new7.gdflix.io',  'new8.gdflix.io',  'new9.gdflix.io',
       'new10.gdflix.io', 'new11.gdflix.io', 'new12.gdflix.io',
