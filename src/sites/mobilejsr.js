@@ -8,10 +8,11 @@ class MobileJSR extends BaseSite {
     super();
     this.name    = 'MobileJSR';
     this.id      = 'mobilejsr';
-    this.version = '3.1.0';
+    this.version = '3.2.0';
     this.domains = [
       'mobilejsr.best', 'mobilejsr.me', 'mobilejsr.com',
       'mobilejsr.in',  'mobilejsr.click', 'mobilejsr.fun',
+      'mobilejsr.net', 'mobilejsr.org', 'mobilejsr.xyz'
     ];
   }
 
@@ -40,8 +41,12 @@ class MobileJSR extends BaseSite {
       `https://${host}/${slug}`,
       url,
     ];
+
     for (const ah of this.domains.filter(h => h !== host)) {
-      tryUrls.push(`https://${ah}/view/${slug}`, `https://${ah}/view/${slug}/`);
+      tryUrls.push(
+        `https://${ah}/view/${slug}`,
+        `https://${ah}/view/${slug}/`
+      );
     }
 
     let unlocked = null;
@@ -51,7 +56,7 @@ class MobileJSR extends BaseSite {
       try {
         const tryHost = new URL(tryUrl).hostname;
 
-        // 1) GET the locked page (session + csrf)
+        // 1) GET locked page (session + csrf)
         const getRes = await rawGet(tryUrl, {
           jar,
           headers: _headers(tryHost, ua, tryUrl),
@@ -65,11 +70,11 @@ class MobileJSR extends BaseSite {
 
         let html = getRes.body;
 
-        if (/cf-browser-verification|challenge-platform|Just a moment/i.test(html)) {
+        if (/cf-browser-verification|challenge-platform|Just a moment|cf-chl|__cf_chl/i.test(html)) {
           throw new Error('MobileJSR: Cloudflare challenge — residential proxy needed');
         }
 
-        // 2) If unlock form present → force POST with csrf
+        // 2) unlock form present → force POST with csrf
         if (/Unlock Links|name=["']_csrf["']/i.test(html)) {
           const csrf = _csrf(html);
           if (!csrf) {
@@ -79,7 +84,6 @@ class MobileJSR extends BaseSite {
 
           console.log(`[mobilejsr] unlocking ${tryUrl}`);
 
-          // POST to same URL (form action="")
           const postRes = await rawPost(tryUrl, {
             jar,
             headers: {
@@ -118,7 +122,7 @@ class MobileJSR extends BaseSite {
 
     if (!unlocked) throw lastErr || new Error('MobileJSR: all attempts failed');
 
-    const meta = _meta(unlocked.html, slug);
+    const meta  = _meta(unlocked.html, slug);
     const final = await _chainAll(unlocked.servers);
     final.sort((a, b) => _prio(a.server) - _prio(b.server));
 
@@ -129,7 +133,8 @@ class MobileJSR extends BaseSite {
 // ── csrf ──────────────────────────────────────────────────────────────────
 function _csrf(html) {
   const m = html.match(/name=["']_csrf["']\s+value=["']([^"']+)["']/i)
-         || html.match(/value=["']([^"']+)["']\s+name=["']_csrf["']/i);
+         || html.match(/value=["']([^"']+)["']\s+name=["']_csrf["']/i)
+         || html.match(/_csrf["']\s*:\s*["']([^"']+)["']/i);
   return m ? m[1] : null;
 }
 
@@ -137,7 +142,7 @@ function _csrf(html) {
 function _headers(host, ua, referer) {
   return {
     'User-Agent'               : ua,
-    'Accept'                   : 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept'                   : 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language'          : 'en-US,en;q=0.9',
     'Accept-Encoding'          : 'gzip, deflate, br',
     'Cache-Control'            : 'max-age=0',
@@ -200,26 +205,26 @@ function _scrape(html) {
 
 function _server(url) {
   const u = url.toLowerCase();
-  if (/hubcloud\./.test(u))     return 'hubcloud';
-  if (/hubdrive\./.test(u))     return 'hubdrive';
-  if (/filepress\./.test(u))    return 'filepress';
-  if (/gofile\.io/.test(u))     return 'gofile';
-  if (/1fichier\.com/.test(u))  return '1fichier';
-  if (/streamtape\./.test(u))   return 'streamtape';
-  if (/voe\.sx/.test(u))        return 'voe';
-  if (/vikingfile\.com/.test(u))return 'vikingfile';
-  if (/megaup\.net/.test(u))    return 'megaup';
-  if (/multiup\.io/.test(u))    return 'multiup';
-  if (/uploadflix\./.test(u))   return 'uploadflix';
-  if (/frdl\.io/.test(u))       return 'frdl';
-  if (/fastdl\./.test(u))       return 'fastdl';
-  if (/mcloud\./.test(u))       return 'mcloud';
-  if (/gdflix/.test(u))         return 'gdflix';
-  if (/pixeldrain/.test(u))     return 'pixeldrain';
-  if (/mediafire/.test(u))      return 'mediafire';
-  if (/buzzheavier/.test(u))    return 'buzzheavier';
-  if (/drive\.google/.test(u))  return 'gdrive';
-  if (/mega\.nz/.test(u))       return 'mega';
+  if (/hubcloud\./.test(u))      return 'hubcloud';
+  if (/hubdrive\./.test(u))      return 'hubdrive';
+  if (/filepress\./.test(u))     return 'filepress';
+  if (/gofile\.io/.test(u))      return 'gofile';
+  if (/1fichier\.com/.test(u))   return '1fichier';
+  if (/streamtape\./.test(u))    return 'streamtape';
+  if (/voe\.sx/.test(u))         return 'voe';
+  if (/vikingfile\.com/.test(u)) return 'vikingfile';
+  if (/megaup\.net/.test(u))     return 'megaup';
+  if (/multiup\.io/.test(u))     return 'multiup';
+  if (/uploadflix\./.test(u))    return 'uploadflix';
+  if (/frdl\.io/.test(u))        return 'frdl';
+  if (/fastdl\./.test(u))        return 'fastdl';
+  if (/mcloud\./.test(u))        return 'mcloud';
+  if (/gdflix/.test(u))          return 'gdflix';
+  if (/pixeldrain/.test(u))      return 'pixeldrain';
+  if (/mediafire/.test(u))       return 'mediafire';
+  if (/buzzheavier/.test(u))     return 'buzzheavier';
+  if (/drive\.google/.test(u))   return 'gdrive';
+  if (/mega\.nz/.test(u))        return 'mega';
   if (/\.r2\.(dev|cloudflarestorage)/.test(u)) return 'r2';
   return null;
 }
@@ -258,8 +263,11 @@ function _prio(s) {
 
 // ── optional plugin chain ─────────────────────────────────────────────────
 async function _chainAll(servers) {
-  const CHAIN = new Set(['hubcloud', 'hubdrive', 'gdflix', 'gofile', 'pixeldrain', 'streamtape', 'voe', 'fastdl', 'mcloud']);
-  const out = [];
+  const CHAIN = new Set([
+    'hubcloud', 'hubdrive', 'gdflix', 'gofile',
+    'pixeldrain', 'streamtape', 'voe', 'fastdl', 'mcloud'
+  ]);
+  const out  = [];
   const seen = new Set();
 
   for (const link of servers) {
@@ -270,6 +278,7 @@ async function _chainAll(servers) {
       }
       continue;
     }
+
     try {
       const plugin = _plugin(link.server);
       if (!plugin) {
@@ -279,6 +288,7 @@ async function _chainAll(servers) {
         }
         continue;
       }
+
       const res = await plugin.bypass(link.url);
       if (res?.servers?.length) {
         for (const s of res.servers) {
