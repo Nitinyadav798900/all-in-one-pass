@@ -8,7 +8,7 @@ class MobileJSR extends BaseSite {
     super();
     this.name    = 'MobileJSR';
     this.id      = 'mobilejsr';
-    this.version = '3.3.0';
+    this.version = '3.4.0';
     this.domains = [
       'mobilejsr.me', 'mobilejsr.best', 'mobilejsr.com',
       'mobilejsr.in', 'mobilejsr.click', 'mobilejsr.fun',
@@ -25,7 +25,7 @@ class MobileJSR extends BaseSite {
 
   validate(html) {
     return {
-      valid: /Unlock Links|_csrf|view-links|hubcloud|hubdrive|filepress|gofile|1fichier|streamtape|voe\.sx|encoded|base64/i.test(html),
+      valid: /Unlock Links|_csrf|view-links|view-well|hubcloud|hubdrive|filepress|gofile|1fichier|streamtape|voe\.sx/i.test(html),
       reason: 'Missing MobileJSR structure',
     };
   }
@@ -35,17 +35,11 @@ class MobileJSR extends BaseSite {
     const jar = new CookieJar();
     const ua  = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-    // smart order: original host first, then rest (no spam)
     const orderedHosts = [host, ...this.domains.filter(h => h !== host)];
-
     const tryUrls = [];
     for (const h of orderedHosts) {
-      tryUrls.push(
-        `https://${h}/view/${slug}`,
-        `https://${h}/view/${slug}/`
-      );
+      tryUrls.push(`https://${h}/view/${slug}`, `https://${h}/view/${slug}/`);
     }
-    // last fallback
     tryUrls.push(url);
 
     let unlocked = null;
@@ -53,16 +47,12 @@ class MobileJSR extends BaseSite {
     let hit429   = false;
 
     for (const tryUrl of tryUrls) {
-      // if we already got rate-limited hard, skip remaining mirrors
-      if (hit429 && tryUrls.indexOf(tryUrl) > 3) {
-        console.warn('[mobilejsr] skipping remaining mirrors after 429');
-        break;
-      }
+      if (hit429 && tryUrls.indexOf(tryUrl) > 3) break;
 
       try {
         const tryHost = new URL(tryUrl).hostname;
 
-        // 1) GET with retry on 429
+        // 1) GET with 429 retry
         let getRes = null;
         for (let attempt = 0; attempt < 3; attempt++) {
           getRes = await rawGet(tryUrl, {
@@ -73,8 +63,8 @@ class MobileJSR extends BaseSite {
 
           if (getRes && getRes.status === 429) {
             hit429 = true;
-            const wait = 1800 + attempt * 2200; // 1.8s → 4s → 6.2s
-            console.warn(`[mobilejsr] 429 on ${tryUrl} — waiting ${wait}ms (try ${attempt + 1}/3)`);
+            const wait = 1800 + attempt * 2200;
+            console.warn(`[mobilejsr] 429 on ${tryUrl} — waiting ${wait}ms`);
             await _sleep(wait);
             continue;
           }
@@ -93,7 +83,7 @@ class MobileJSR extends BaseSite {
           throw new Error('MobileJSR: Cloudflare challenge — residential proxy needed');
         }
 
-        // 2) unlock form present → POST with csrf
+        // 2) unlock if form present
         if (/Unlock Links|name=["']_csrf["']/i.test(html)) {
           const csrf = _csrf(html);
           if (!csrf) {
@@ -102,9 +92,7 @@ class MobileJSR extends BaseSite {
           }
 
           console.log(`[mobilejsr] unlocking ${tryUrl}`);
-
-          // small pause before POST (looks less bot-like)
-          await _sleep(600 + Math.random() * 400);
+          await _sleep(500 + Math.random() * 500);
 
           const postRes = await rawPost(tryUrl, {
             jar,
@@ -120,7 +108,6 @@ class MobileJSR extends BaseSite {
 
           if (postRes && postRes.status === 429) {
             hit429 = true;
-            console.warn('[mobilejsr] 429 on unlock POST — backing off');
             await _sleep(3500);
             lastErr = new Error(`MobileJSR: unlock POST 429 ${tryUrl}`);
             continue;
@@ -131,19 +118,22 @@ class MobileJSR extends BaseSite {
             console.log(`[mobilejsr] unlocked, len=${html.length}`);
           } else {
             lastErr = new Error(`MobileJSR: unlock POST failed ${postRes?.status}`);
-            // still try to scrape whatever we have
           }
         }
 
-        // 3) parse links
+        // 3) aggressive scrape
         const servers = _scrape(html);
         if (servers && servers.length) {
           unlocked = { html, servers, tryUrl };
           break;
         }
 
+        // debug help
+        const hasWell = /view-well|view-links|Links Unlocked/i.test(html);
+        console.error(`[mobilejsr] no links found. hasWell=${hasWell} len=${html.length}`);
+        console.error('[mobilejsr] snippet:', html.slice(0, 2000));
+
         lastErr = new Error('MobileJSR: no download links found after unlock');
-        console.error('[mobilejsr] no links, snippet:', html.slice(0, 1200));
       } catch (e) {
         lastErr = e;
         console.warn(`[mobilejsr] ${tryUrl}: ${e.message}`);
@@ -153,7 +143,7 @@ class MobileJSR extends BaseSite {
 
     if (!unlocked) {
       if (hit429) {
-        throw new Error('MobileJSR: rate limited (429). Wait 30-60s or use different IP / residential proxy.');
+        throw new Error('MobileJSR: rate limited (429). Wait 30-60s or use different IP.');
       }
       throw lastErr || new Error('MobileJSR: all attempts failed');
     }
@@ -198,40 +188,83 @@ function _headers(host, ua, referer) {
   };
 }
 
+/**
+ * Aggressive multi-strategy scraper
+ * Handles:
+ * - normal <a href>
+ * - jammed links (no spaces between tags)
+ * - view-well / view-links blocks
+ * - bare host URLs
+ * - base64 blobs
+ */
 function _scrape(html) {
   const links = [];
   const seen  = new Set();
 
-  const re = /href=["'](https?:\/\/[^"'\s>]+)["']/gi;
-  let m;
-  while ((m = re.exec(html)) !== null) {
-    const url = m[1].replace(/&amp;/g, '&').trim();
-    if (seen.has(url)) continue;
+  const add = (raw) => {
+    if (!raw) return;
+    let url = raw.replace(/&amp;/g, '&').replace(/&quot;/g, '"').trim();
+    // clean trailing junk
+    url = url.replace(/[),.;'"\s]+$/, '');
+    if (!/^https?:\/\//i.test(url)) return;
+    if (seen.has(url)) return;
+    if (/mobilejsr\.|google\.|facebook\.|twitter\.|analytics|recaptcha|cloudflare|cauteryjoey|llvpn|xads|waust/i.test(url)) return;
+
     const server = _server(url);
-    if (!server) continue;
+    if (!server) return;
+
     seen.add(url);
     links.push({ label: _label(server), url, server });
-  }
+  };
 
-  if (!links.length) {
-    const re2 = /https?:\/\/(?:hubcloud|hubdrive|filepress|gofile|1fichier|streamtape|voe\.sx|vikingfile|megaup|multiup|uploadflix|frdl|fastdl|mcloud|gdflix|pixeldrain|mediafire|buzzheavier)[^\s"'<>]+/gi;
-    while ((m = re2.exec(html)) !== null) {
-      const url = m[0].replace(/[),.;]+$/, '');
-      if (seen.has(url)) continue;
-      const server = _server(url);
-      if (!server) continue;
-      seen.add(url);
-      links.push({ label: _label(server), url, server });
+  // Strategy 1: dedicated view-well / view-links block (most reliable)
+  const wellMatch = html.match(/class=["'][^"']*(?:view-well|view-links)[^"']*["'][^>]*>([\s\S]*?)(?:<\/div>|\n\s*<\/div>)/i);
+  if (wellMatch) {
+    const block = wellMatch[1];
+    // normal anchors
+    for (const m of block.matchAll(/href=["'](https?:\/\/[^"']+)["']/gi)) {
+      add(m[1]);
+    }
+    // jammed anchors (sometimes they concatenate without proper spacing)
+    for (const m of block.matchAll(/https?:\/\/[a-zA-Z0-9.-]+\.[a-z]{2,}[^\s"'<>]*/gi)) {
+      add(m[0]);
     }
   }
 
+  // Strategy 2: all href= in the whole page
   if (!links.length) {
-    const b64 = html.match(/(?:encoded|atob)\s*[:=(]\s*["']([A-Za-z0-9+/=]{40,})["']/i);
+    for (const m of html.matchAll(/href=["'](https?:\/\/[^"']+)["']/gi)) {
+      add(m[1]);
+    }
+  }
+
+  // Strategy 3: bare known-host URLs anywhere
+  if (!links.length) {
+    const re = /https?:\/\/(?:(?:www|new\d*|dl)\.)?(?:hubcloud|hubdrive|filepress|gofile|1fichier|streamtape|voe\.sx|vikingfile|megaup|multiup|uploadflix|frdl|fastdl|mcloud|gdflix|pixeldrain|mediafire|buzzheavier)[^\s"'<>]*/gi;
+    for (const m of html.matchAll(re)) {
+      add(m[0]);
+    }
+  }
+
+  // Strategy 4: base64 last resort
+  if (!links.length) {
+    const b64 = html.match(/(?:encoded|atob|btoa)\s*[:=(]\s*["']([A-Za-z0-9+/=]{40,})["']/i);
     if (b64) {
       try {
         const decoded = Buffer.from(b64[1], 'base64').toString('utf8');
         return _scrape(decoded);
       } catch (_) {}
+    }
+  }
+
+  // Strategy 5: look inside <script> for hard-coded links (some protectors do this)
+  if (!links.length) {
+    for (const m of html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)) {
+      const script = m[1];
+      const re = /https?:\/\/(?:hubcloud|hubdrive|filepress|gofile|1fichier|streamtape|voe\.sx|vikingfile|megaup|multiup|uploadflix|frdl)[^\s"'<>\\]+/gi;
+      for (const sm of script.matchAll(re)) {
+        add(sm[0].replace(/\\u0026/g, '&').replace(/\\\//g, '/'));
+      }
     }
   }
 
@@ -280,8 +313,9 @@ function _label(s) {
 function _meta(html, fallback) {
   const meta = { filename: fallback };
   const t = html.match(/<h1[^>]*>([^<]{5,200})<\/h1>/i)
-         || html.match(/<title[^>]*>([^<]{5,200})<\/title>/i);
-  if (t) meta.title = t[1].trim().replace(/\s*[-|].*$/, '').trim();
+         || html.match(/<title[^>]*>([^<]{5,200})<\/title>/i)
+         || html.match(/Links Unlocked[^<]*<\/h1>/i);
+  if (t) meta.title = (t[1] || 'Unlocked').trim().replace(/\s*[-|].*$/, '').trim();
   return meta;
 }
 
