@@ -5,12 +5,12 @@ const { rawGet, rawPost, sleep, CookieJar } = require('../http');
 
 /**
  * LinksDDR link protector
- * Domains: linksddr.com, linksbaba.com, jiolink.in (same codebase)
- * URL: https://linksddr.com/view/ID
+ * Domains: linksddr.com, linksbaba.com, jiolink.in, linkspoint.net (same codebase)
+ * URL: https://linksddr.com/view/ID  or  https://linkspoint.net/ID
  *
  * Flow:
- *   1. GET /view/ID  → extract _csrf_token_XXXX hidden field
- *   2. POST /view/ID → form submit (unlock) → view-well links
+ *   1. GET page  → extract _csrf_token_XXXX hidden field
+ *   2. POST page → form submit (unlock) → view-well links
  *   3. Chain each link through its own plugin
  */
 class LinksDDR extends BaseSite {
@@ -18,7 +18,7 @@ class LinksDDR extends BaseSite {
     super();
     this.name    = 'LinksDDR';
     this.id      = 'linksddr';
-    this.version = '1.0.0';
+    this.version = '1.1.0';
     this.domains = [
       'linksddr.com', 'linksbaba.com', 'jiolink.in', 'linkspoint.net',
       'linksddr.net', 'linksddr.org',
@@ -27,8 +27,15 @@ class LinksDDR extends BaseSite {
 
   extract(url) {
     const u = new URL(url);
-    const m = u.pathname.match(/\/view\/([a-zA-Z0-9]+)/);
+
+    // /view/ID, /v/ID, /link/ID format
+    let m = u.pathname.match(/\/(?:view|v|link)\/([a-zA-Z0-9_-]+)/i);
     if (m) return { id: m[1], host: u.hostname };
+
+    // Direct root ID format (e.g. https://linkspoint.net/1508342150)
+    m = u.pathname.match(/^\/([a-zA-Z0-9_-]{4,})\/?$/);
+    if (m) return { id: m[1], host: u.hostname };
+
     throw new Error('LinksDDR: cannot extract view ID');
   }
 
@@ -80,7 +87,7 @@ class LinksDDR extends BaseSite {
 
     if (!csrfMatch) {
       // Maybe page already has links (some configs skip form)
-      const links = _extractViewWell(getHtml);
+      const links = _extractViewWell(getHtml, host);
       if (links.length > 0) {
         console.log('[linksddr] no csrf but links found directly');
         return this._processLinks(id, host, getHtml, url);
@@ -91,7 +98,7 @@ class LinksDDR extends BaseSite {
 
     const csrfName  = csrfMatch[1];
     const csrfValue = csrfMatch[2];
-    console.log(`[linksddr] csrf name=${csrfName} value=${csrfValue.slice(0,10)}...`);
+    console.log(`[linksddr] csrf name=${csrfName} value=${csrfValue.slice(0, 10)}...`);
 
     await sleep(1000); // human-like delay
 
@@ -130,7 +137,7 @@ class LinksDDR extends BaseSite {
   }
 
   async _processLinks(id, host, html, sourceUrl) {
-    const rawLinks = _extractViewWell(html);
+    const rawLinks = _extractViewWell(html, host);
 
     console.log(`[linksddr] id=${id} extracted ${rawLinks.length} links`);
     rawLinks.forEach(l => console.log(`  raw → [${l.type}] ${l.url}`));
@@ -152,7 +159,7 @@ class LinksDDR extends BaseSite {
           finalServers.push(s);
         }
       } catch (e) {
-        console.warn(`[linksddr] chain [${link.type}] ${link.url.slice(0,60)}: ${e.message}`);
+        console.warn(`[linksddr] chain [${link.type}] ${link.url.slice(0, 60)}: ${e.message}`);
         if (!seen.has(link.url)) {
           seen.add(link.url);
           finalServers.push({
@@ -182,9 +189,9 @@ class LinksDDR extends BaseSite {
 
 async function _chainLink(link) {
   const CHAINABLE = new Set([
-    'hubcloud','hubdrive','multicloud','drivehub',
-    'gdflix','gofile','pixeldrain','streamtape','voe',
-    'fastdl','sendnow',
+    'hubcloud', 'hubdrive', 'multicloud', 'drivehub',
+    'gdflix', 'gofile', 'pixeldrain', 'streamtape', 'voe',
+    'fastdl', 'sendnow',
   ]);
 
   if (!CHAINABLE.has(link.type)) {
@@ -232,18 +239,30 @@ async function _chainLink(link) {
 
 // ── Extract links from view-well ──────────────────────────────────────────
 
-function _extractViewWell(html) {
-  const results = [], seen = new Set();
+function _extractViewWell(html, currentHost = '') {
+  const results = [];
+  const seen = new Set();
+  const selfHost = currentHost.toLowerCase().replace(/^www\./, '');
 
   const push = (rawUrl) => {
     let url;
     try { url = new URL(rawUrl.trim()).href; } catch { return; }
     if (!url.startsWith('http') || seen.has(url)) return;
-    // skip self / nav links
-    if (url.includes('linksddr.com') || url.includes('linksbaba.com') ||
-        url.includes('jiolink.in') || url.includes('google.com/recaptcha') ||
-        url.includes('googleapis.com') || url.includes('stackpath.bootstrap') ||
-        url.includes('cloudflareinsights')) return;
+
+    // skip self / nav / CDN links
+    const uHost = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+    if (
+      (selfHost && uHost === selfHost) ||
+      uHost.includes('linksddr.') ||
+      uHost.includes('linksbaba.') ||
+      uHost.includes('jiolink.') ||
+      uHost.includes('linkspoint.') ||
+      url.includes('google.com/recaptcha') ||
+      url.includes('googleapis.com') ||
+      url.includes('stackpath.bootstrap') ||
+      url.includes('cloudflareinsights')
+    ) return;
+
     seen.add(url);
     const type = _guessType(url);
     results.push({ label: _labelFor(url), url, type });
@@ -339,17 +358,17 @@ function _guessType(url) {
 
 function _priority(server) {
   const p = {
-    r2:0, cdn:0,
-    hubcloud:1, multicloud:1,
-    drivehub:2, hubdrive:2,
-    gdflix:3, gofile:4,
-    pixeldrain:5, gdrive:6,
-    mega:7, mediafire:8,
-    streamtape:9, voe:10,
-    '1fichier':11, megaup:12,
-    vikingfile:13, multiup:14,
-    uploadflix:15, filepress:16,
-    direct:50,
+    r2: 0, cdn: 0,
+    hubcloud: 1, multicloud: 1,
+    drivehub: 2, hubdrive: 2,
+    gdflix: 3, gofile: 4,
+    pixeldrain: 5, gdrive: 6,
+    mega: 7, mediafire: 8,
+    streamtape: 9, voe: 10,
+    '1fichier': 11, megaup: 12,
+    vikingfile: 13, multiup: 14,
+    uploadflix: 15, filepress: 16,
+    direct: 50,
   };
   return p[server] ?? 30;
 }
