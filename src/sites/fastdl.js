@@ -8,18 +8,20 @@ class FastDL extends BaseSite {
     super();
     this.name    = 'FastDL';
     this.id      = 'fastdl';
-    this.version = '1.0.0';
+    this.version = '1.2.0';
     this.domains = [
       'fastdl.rest',
       'fastdl.icu',
       'fastdl.top',
       'fastdl.lol',
+      'fastdlserver.site',
+      'dl.fastdlserver.site',
     ];
   }
 
   extract(url) {
     const u = new URL(url);
-    // /embed.php?download=TOKEN  or  /TOKEN  or  /file/TOKEN
+    // ?download=TOKEN | ?id=TOKEN | /embed.php/TOKEN | /file/TOKEN | /TOKEN
     const token =
       u.searchParams.get('download') ||
       u.searchParams.get('id')       ||
@@ -31,36 +33,84 @@ class FastDL extends BaseSite {
 
   validate(html) {
     return {
-      valid : html.includes('vd') || html.includes('Download Now'),
+      valid : typeof html === 'string' && (
+        html.includes('id="vd"') ||
+        html.includes("id='vd'") ||
+        html.includes('Download Now') ||
+        html.includes('googleusercontent.com') ||
+        /gdflix/i.test(html)
+      ),
       reason: 'Missing FastDL download structure',
     };
   }
 
   async bypass(url) {
     const { token, host } = this.extract(url);
+    const jar = new CookieJar();
 
-    // normalise to embed URL
-    const embedUrl = `https://${host}/embed.php?download=${token}`;
-    const jar      = new CookieJar();
+    const embedUrl = `https://${host}/embed.php?download=${encodeURIComponent(token)}`;
+    // Pehle original URL try karo (e.g. dl.fastdlserver.site/?id=...), phir embed fallback
+    const candidates = [url, embedUrl].filter((u, i, arr) => u && arr.indexOf(u) === i);
 
-    const page = await rawGet(embedUrl, {
-      jar,
-      referer: `https://${host}/`,
-      headers: {
-        'Accept'                   : 'text/html,application/xhtml+xml,*/*;q=0.8',
-        'Upgrade-Insecure-Requests': '1',
-      },
-      timeout: 15000,
-    });
+    let html    = '';
+    let usedUrl = url;
+    let direct  = null;
 
-    if (page.status === 404) throw new Error(`FastDL: file not found (${token})`);
-    if (page.status >= 400) throw new Error(`FastDL: HTTP ${page.status}`);
+    for (const targetUrl of candidates) {
+      try {
+        const page = await rawGet(targetUrl, {
+          jar,
+          referer: `https://${host}/`,
+          headers: {
+            'Accept'                   : 'text/html,application/xhtml+xml,*/*;q=0.8',
+            'Upgrade-Insecure-Requests': '1',
+          },
+          timeout: 15000,
+        });
 
-    const html = page.body || '';
+        const finalUrl = page.finalUrl || targetUrl;
 
-    // primary: <a id="vd" href="DIRECT_URL">
-    const direct = _extractDirect(html);
+        // 1. HTTP redirect → GDFlix (e.g. dl.fastdlserver.site → new12.gdflix.io/file/...)
+        if (/gdflix/i.test(finalUrl)) {
+          console.log(`[fastdl] redirected to GDFlix → ${finalUrl}`);
+          const gdflix = require('./gdflix');
+          return await gdflix.bypass(finalUrl);
+        }
+
+        if (page.status === 404 || page.status >= 400) continue;
+
+        const body = typeof page.body === 'string' ? page.body : '';
+
+        // 2. HTML / JS / meta-refresh redirect → GDFlix
+        const gdMatch = body.match(
+          /https?:\/\/[a-z0-9.-]*gdflix[a-z0-9.-]*\/(?:file|f|d)\/[a-zA-Z0-9_-]+/i
+        );
+        if (gdMatch && !body.includes('id="vd"') && !body.includes("id='vd'")) {
+          console.log(`[fastdl] chained to GDFlix from page → ${gdMatch[0]}`);
+          const gdflix = require('./gdflix');
+          return await gdflix.bypass(gdMatch[0]);
+        }
+
+        // 3. Normal FastDL direct link extraction
+        const found = _extractDirect(body);
+        if (found) {
+          html    = body;
+          usedUrl = finalUrl;
+          direct  = found;
+          break;
+        }
+
+        if (!html && body) {
+          html    = body;
+          usedUrl = finalUrl;
+        }
+      } catch (e) {
+        console.warn(`[fastdl] fetch failed (${targetUrl.slice(0, 60)}): ${e.message}`);
+      }
+    }
+
     if (!direct) {
+      console.error('[fastdl] usedUrl:', usedUrl);
       console.error('[fastdl] snippet:', html.slice(0, 1500));
       throw new Error('FastDL: download URL not found in page');
     }
@@ -72,7 +122,7 @@ class FastDL extends BaseSite {
       server: _guessServer(direct),
     }];
 
-    return this._result(token, meta, servers, { embed_url: embedUrl });
+    return this._result(token, meta, servers, { embed_url: usedUrl });
   }
 }
 
@@ -82,25 +132,29 @@ function _extractDirect(html) {
   // <a id="vd" href="URL">
   const vdHref = html.match(/<a[^>]+id=["']vd["'][^>]+href=["']([^"']+)["']/i)
               || html.match(/href=["']([^"']+)["'][^>]*id=["']vd["']/i);
-  if (vdHref) return vdHref[1];
+  if (vdHref) return _cleanUrl(vdHref[1]);
 
   // googleusercontent direct
   const guc = html.match(/href=["'](https:\/\/video-downloads\.googleusercontent\.com\/[^"']+)["']/i);
-  if (guc) return guc[1];
+  if (guc) return _cleanUrl(guc[1]);
 
   // any googleusercontent URL in page
   const gucRaw = html.match(/(https:\/\/video-downloads\.googleusercontent\.com\/[^\s"'<>]+)/);
-  if (gucRaw) return gucRaw[1];
+  if (gucRaw) return _cleanUrl(gucRaw[1]);
 
   // generic direct file link
   const gen = html.match(/href=["'](https?:\/\/[^"']+\.(?:mp4|mkv|avi|zip|rar|7z|pdf)(?:\?[^"']*)?)["']/i);
-  if (gen) return gen[1];
+  if (gen) return _cleanUrl(gen[1]);
 
   return null;
 }
 
+function _cleanUrl(raw) {
+  return String(raw || '').replace(/&amp;/g, '&').trim();
+}
+
 function _parseMeta(html, fallbackId) {
-  const meta = { filename: fallbackId };
+  const meta  = { filename: fallbackId };
   const title = html.match(/<title[^>]*>([^<]{3,200})<\/title>/i);
   if (title) meta.title = title[1].trim();
   return meta;
