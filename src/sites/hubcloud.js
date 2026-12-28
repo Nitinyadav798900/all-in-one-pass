@@ -1,35 +1,192 @@
 'use strict';
 
+const net = require('net');
+const cheerio = require('cheerio');
 const BaseSite = require('../site-base');
 const { rawGet, sleep, globalJar } = require('../http');
 
+// ── Configuration ─────────────────────────────────────────────────────────
+const DEFAULT_DOMAINS = [
+  'hubcloud.art', 'hubcloud.pw', 'hubcloud.cx', 'hubcloud.mov',
+  'hubcloud.ist', 'hubcloud.ink', 'hubcloud.in', 'hubcloud.fans',
+  'hubcloud.club', 'hubcloud.one', 'hubcloud.fit', 'hubcloud.bz',
+  'zee4k.lol',
+];
+
+const CONFIG = {
+  REQUEST_TIMEOUT_MS: Number(process.env.HUBCLOUD_TIMEOUT_MS) || 15000,
+  OVERALL_TIMEOUT_MS: Number(process.env.HUBCLOUD_OVERALL_TIMEOUT_MS) || 35000,
+  HOST_BATCH_SIZE: 3,
+  MAX_RETRIES: 1,
+  CACHE_TTL_MS: Number(process.env.HUBCLOUD_CACHE_TTL_MS) || 120000, // 2 min
+  MAX_CACHE_SIZE: 200,
+};
+
+// ── Structured Error ──────────────────────────────────────────────────────
+class HubCloudError extends Error {
+  constructor(code, message, statusCode = 502, details = {}) {
+    super(message);
+    this.name = 'HubCloudError';
+    this.code = code;
+    this.statusCode = statusCode;
+    this.details = details;
+  }
+}
+
+// ── Lightweight TTL Cache ─────────────────────────────────────────────────
+const _cache = new Map();
+
+function _getCache(key) {
+  const entry = _cache.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    _cache.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function _setCache(key, value, servers = []) {
+  let ttl = CONFIG.CACHE_TTL_MS;
+
+  // Signed R2 URLs ki actual expiry check karke TTL clamp karein
+  const now = Date.now();
+  for (const s of servers) {
+    const expAt = _parseSignedExpiryMs(s.url);
+    if (expAt && expAt > now) {
+      const remaining = expAt - now - 15000; // 15s safety buffer
+      if (remaining > 0 && remaining < ttl) ttl = remaining;
+    }
+  }
+
+  if (ttl < 5000) return; // bahut kam bacha ho to cache na karein
+
+  if (_cache.size >= CONFIG.MAX_CACHE_SIZE) {
+    const oldestKey = _cache.keys().next().value;
+    if (oldestKey !== undefined) _cache.delete(oldestKey);
+  }
+
+  _cache.set(key, { value, expiresAt: now + ttl });
+}
+
+function _parseSignedExpiryMs(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const amzDate = u.searchParams.get('X-Amz-Date');       // e.g. 20261228T120000Z
+    const amzExp  = u.searchParams.get('X-Amz-Expires');    // seconds
+    if (!amzDate || !amzExp) return null;
+    const m = amzDate.match(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/i);
+    if (!m) return null;
+    const startMs = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+    const expSec = Number(amzExp);
+    return Number.isFinite(expSec) ? startMs + expSec * 1000 : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// ── SSRF Protection ───────────────────────────────────────────────────────
+function _isPrivateIp(ip) {
+  const family = net.isIP(ip);
+  if (family === 4) {
+    const [a, b] = ip.split('.').map(Number);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    return false;
+  }
+  if (family === 6) {
+    const norm = ip.toLowerCase();
+    if (norm === '::1' || norm === '::') return true;
+    if (norm.startsWith('fc') || norm.startsWith('fd')) return true; // ULA
+    if (norm.startsWith('fe80:')) return true; // link-local
+    if (norm.startsWith('::ffff:')) {
+      return _isPrivateIp(norm.slice(7));
+    }
+    return false;
+  }
+  return false;
+}
+
+function _isSafePublicUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+      return false;
+    }
+    if (net.isIP(host) && _isPrivateIp(host)) return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// ── HTTP Helper with Retry + Backoff ──────────────────────────────────────
+async function _requestWithRetry(url, opts = {}, retries = CONFIG.MAX_RETRIES) {
+  if (!_isSafePublicUrl(url)) {
+    throw new HubCloudError('UNSAFE_URL', `Blocked non-public URL: ${url}`, 400);
+  }
+
+  const reqOpts = {
+    timeout: CONFIG.REQUEST_TIMEOUT_MS,
+    ...opts,
+  };
+
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await rawGet(url, reqOpts);
+      const retryableStatus = res && (res.status === 429 || (res.status >= 500 && res.status <= 599));
+      if (retryableStatus && attempt < retries) {
+        await sleep(250 * 2 ** attempt);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.code || err?.message || '');
+      const isTransient = /ETIMEDOUT|ECONNRESET|EAI_AGAIN|ECONNREFUSED|timeout|socket/i.test(msg);
+      if (isTransient && attempt < retries) {
+        await sleep(250 * 2 ** attempt);
+        continue;
+      }
+      break;
+    }
+  }
+
+  throw lastErr || new HubCloudError('UPSTREAM_ERROR', 'Upstream request failed', 502);
+}
+
+// ── Main Class ────────────────────────────────────────────────────────────
 class HubCloud extends BaseSite {
   constructor() {
     super();
     this.name    = 'HubCloud';
     this.id      = 'hubcloud';
-    this.version = '2.4.0';
-    this.domains = [
-      'hubcloud.art', 'hubcloud.pw', 'hubcloud.cx', 'hubcloud.mov',
-      'hubcloud.ist', 'hubcloud.ink', 'hubcloud.in', 'hubcloud.fans',
-      'hubcloud.club', 'hubcloud.one', 'hubcloud.fit', 'hubcloud.bz',
-      'zee4k.lol',
-    ];
+    this.version = '3.0.0';
+    this.domains = _loadDomains();
   }
 
-  /**
-   * Kisi bhi HubCloud domain aur path (/video/, /drive/, /box/, /d/, /file/, etc.)
-   * se file ID aur metadata nikaalta hai.
-   */
   extract(url) {
-    const u = new URL(url);
+    let u;
+    try {
+      u = new URL(url);
+    } catch (_) {
+      throw new HubCloudError('INVALID_URL', 'HubCloud: invalid URL provided', 400);
+    }
 
-    // Known path types first
+    if (!_isSafePublicUrl(url)) {
+      throw new HubCloudError('UNSAFE_URL', 'HubCloud: URL protocol or host is not allowed', 400);
+    }
+
     let match = u.pathname.match(
       /\/(drive|d|file|video|box|v|embed|download|watch)\/([a-zA-Z0-9_-]{4,})/i
     );
 
-    // Generic fallback: kisi bhi /<segment>/<id> pattern ke liye
     if (!match) {
       const parts = u.pathname.split('/').filter(Boolean);
       if (parts.length >= 2 && /^[a-zA-Z0-9_-]{5,}$/.test(parts[parts.length - 1])) {
@@ -40,7 +197,7 @@ class HubCloud extends BaseSite {
     }
 
     if (!match) {
-      throw new Error('HubCloud: cannot extract file ID from URL');
+      throw new HubCloudError('INVALID_URL', 'HubCloud: cannot extract file ID from URL', 400);
     }
 
     return {
@@ -73,73 +230,30 @@ class HubCloud extends BaseSite {
     };
   }
 
-  async bypass(url) {
+  async bypass(url, options = {}) {
     const { id, pathType, host: initialHost, token: existingToken } = this.extract(url);
+    const cacheKey = `${pathType}:${id}`;
 
-    let html1 = null;
-    let url1  = null;
-
-    // ── Stage 1: Open original URL first (any HubCloud domain) ────────
-    try {
-      const directRes = await rawGet(url, { referer: 'https://www.google.com/' });
-      if (
-        directRes.status === 200 &&
-        typeof directRes.body === 'string' &&
-        directRes.body.length > 500 &&
-        this.validate(directRes.body).valid
-      ) {
-        html1 = directRes.body;
-        url1  = directRes.finalUrl || url;
-      }
-    } catch (_) {}
-
-    // ── Stage 1b: Mirror domain + path fallback ───────────────────────
-    if (!html1) {
-      const candidateHosts = [initialHost, ...this.domains].filter(
-        (h, idx, arr) => h && arr.indexOf(h) === idx
-      );
-
-      const candidatePaths = [
-        `/${pathType}/${id}`,
-        `/drive/${id}`,
-        `/video/${id}`,
-        `/box/${id}`,
-        `/d/${id}`,
-        `/file/${id}`,
-      ].filter((p, idx, arr) => arr.indexOf(p) === idx);
-
-      for (const host of candidateHosts) {
-        for (const p of candidatePaths) {
-          const candidateUrl = `https://${host}${p}`;
-          try {
-            const r = await rawGet(candidateUrl, { referer: 'https://www.google.com/' });
-            if (
-              r.status === 200 &&
-              typeof r.body === 'string' &&
-              r.body.length > 500 &&
-              this.validate(r.body).valid
-            ) {
-              html1 = r.body;
-              url1  = r.finalUrl || candidateUrl;
-              break;
-            }
-          } catch (_) {}
-        }
-        if (html1) break;
+    if (!options.bypassCache) {
+      const cached = _getCache(cacheKey);
+      if (cached) {
+        return { ...cached, cached: true };
       }
     }
 
+    const deadline = Date.now() + CONFIG.OVERALL_TIMEOUT_MS;
+    const { html1, url1 } = await this._fetchStage1(url, initialHost, pathType, id, deadline);
+
     if (!html1) {
-      throw new Error(`HubCloud: file not found (${id})`);
+      throw new HubCloudError('NOT_FOUND', `HubCloud: file not found (${id})`, 404, { id, pathType });
     }
 
-    const meta = _parseMeta(html1);
+    const $1 = cheerio.load(html1);
+    const meta = _parseMeta($1, html1);
 
-    // Required session cookies
     globalJar.set('xla', 's4t');
     globalJar.set('xyt', '1');
 
-    // Check if /box/ flow
     const isBoxFlow =
       pathType === 'box' ||
       /\/box\//i.test(url1 || '') ||
@@ -149,36 +263,35 @@ class HubCloud extends BaseSite {
     let finalPage = url1;
     let usedFlow  = isBoxFlow ? 'box' : 'drive';
 
-    // ── Stage 2: Resolve intermediate token page ──────────────────────
+    // ── Stage 2: Resolve token page ───────────────────────────────────
     if (isBoxFlow) {
       let genUrl = null;
       if (existingToken || /[?&]t=[a-f0-9]+/i.test(url1)) {
         genUrl = url1;
       } else {
-        genUrl = _extractBoxToken(html1, url1, id);
+        genUrl = _extractBoxToken($1, html1, url1, id);
       }
 
       if (!genUrl) {
-        // Fallback: try gamerxyt token even on /box/
-        genUrl = _extractTokenUrl(html1, url1);
+        genUrl = _extractTokenUrl($1, html1, url1);
         if (genUrl) usedFlow = 'drive';
       }
 
       if (!genUrl) {
-        // Fallback: direct download links already on html1
-        const early = await _parseServers(html1, url1);
+        const early = await _parseServers($1, html1, url1);
         if (early.length) {
           early.sort((a, b) => _priority(a.server) - _priority(b.server));
-          return this._result(id, meta, early, { final_page: url1, flow: 'box-direct' });
+          const result = this._result(id, meta, early, { final_page: url1, flow: 'box-direct' });
+          _setCache(cacheKey, result, early);
+          return result;
         }
-        console.error('[hubcloud] box token not found url:', url1);
-        console.error('[hubcloud] html1 snippet:', html1.slice(0, 1200));
-        throw new Error('HubCloud: box generate token not found');
+        _logDebug('box token not found', url1, html1);
+        throw new HubCloudError('TOKEN_MISSING', 'HubCloud: box generate token not found', 502, { url: url1 });
       }
 
       await sleep(usedFlow === 'box' ? 800 : 2000);
 
-      const r2 = await rawGet(genUrl, {
+      const r2 = await _requestWithRetry(genUrl, {
         referer: url1,
         headers: { Accept: 'text/html,*/*' },
         timeout: 20000,
@@ -187,33 +300,31 @@ class HubCloud extends BaseSite {
       finalPage = r2.finalUrl || genUrl;
 
       if (!finalHtml || finalHtml.length < 200) {
-        throw new Error('HubCloud: box generate page empty');
+        throw new HubCloudError('EMPTY_PAGE', 'HubCloud: box generate page empty', 502, { url: finalPage });
       }
     } else {
-      // /video/, /drive/, /d/, /file/, or any other path
-      let tokenUrl = _extractTokenUrl(html1, url1);
+      let tokenUrl = _extractTokenUrl($1, html1, url1);
 
-      // Fallback 1: ?t=TOKEN flow (sometimes served on /video/ or /drive/)
       if (!tokenUrl) {
-        tokenUrl = _extractBoxToken(html1, url1, id);
+        tokenUrl = _extractBoxToken($1, html1, url1, id);
         if (tokenUrl) usedFlow = 'box';
       }
 
-      // Fallback 2: direct server links already present on html1
       if (!tokenUrl) {
-        const early = await _parseServers(html1, url1);
+        const early = await _parseServers($1, html1, url1);
         if (early.length) {
           early.sort((a, b) => _priority(a.server) - _priority(b.server));
-          return this._result(id, meta, early, { final_page: url1, flow: 'direct' });
+          const result = this._result(id, meta, early, { final_page: url1, flow: 'direct' });
+          _setCache(cacheKey, result, early);
+          return result;
         }
-        console.error('[hubcloud] token not found url:', url1);
-        console.error('[hubcloud] html1 snippet:', html1.slice(0, 1200));
-        throw new Error('HubCloud: token URL not found');
+        _logDebug('token not found', url1, html1);
+        throw new HubCloudError('TOKEN_MISSING', 'HubCloud: token URL not found', 502, { url: url1 });
       }
 
       await sleep(usedFlow === 'box' ? 800 : 2000);
 
-      const r2 = await rawGet(tokenUrl, {
+      const r2 = await _requestWithRetry(tokenUrl, {
         referer: url1,
         headers: { Accept: 'text/html,*/*' },
         timeout: 20000,
@@ -222,31 +333,116 @@ class HubCloud extends BaseSite {
       finalPage = r2.finalUrl || tokenUrl;
     }
 
-    // ── Stage 3: Extract & resolve all download endpoints ─────────────
-    let servers = await _parseServers(finalHtml, finalPage);
+    // ── Stage 3: Extract & resolve all endpoints ──────────────────────
+    const $2 = cheerio.load(finalHtml);
+    let servers = await _parseServers($2, finalHtml, finalPage);
 
-    // Extra fallback: agar finalHtml mein kuch na mile to html1 pe check karo
     if (servers.length === 0 && finalHtml !== html1) {
-      servers = await _parseServers(html1, url1);
+      servers = await _parseServers($1, html1, url1);
       if (servers.length > 0) finalPage = url1;
     }
 
     if (servers.length === 0) {
-      console.error('[hubcloud] final url:', finalPage);
-      console.error('[hubcloud] html snippet:', finalHtml.slice(0, 1200));
-      throw new Error('HubCloud: no download links found — token expired');
+      _logDebug('no download links found', finalPage, finalHtml);
+      throw new HubCloudError('NO_LINKS', 'HubCloud: no download links found — token expired', 502, { url: finalPage });
     }
 
     servers.sort((a, b) => _priority(a.server) - _priority(b.server));
 
-    return this._result(id, meta, servers, {
+    const result = this._result(id, meta, servers, {
       final_page: finalPage,
       flow: usedFlow,
     });
+    _setCache(cacheKey, result, servers);
+    return result;
+  }
+
+  /**
+   * Stage 1: pehle original URL try karo; fail hone par bounded parallel
+   * batches (HOST_BATCH_SIZE) mein mirror domains try karo.
+   */
+  async _fetchStage1(url, initialHost, pathType, id, deadline) {
+    try {
+      const directRes = await _requestWithRetry(url, { referer: 'https://www.google.com/' });
+      if (
+        directRes.status === 200 &&
+        typeof directRes.body === 'string' &&
+        directRes.body.length > 500 &&
+        this.validate(directRes.body).valid
+      ) {
+        return { html1: directRes.body, url1: directRes.finalUrl || url };
+      }
+    } catch (_) {}
+
+    const candidateHosts = [initialHost, ...this.domains].filter(
+      (h, idx, arr) => h && arr.indexOf(h) === idx
+    );
+
+    const candidatePaths = [
+      `/${pathType}/${id}`,
+      `/drive/${id}`,
+      `/video/${id}`,
+      `/box/${id}`,
+      `/d/${id}`,
+      `/file/${id}`,
+    ].filter((p, idx, arr) => arr.indexOf(p) === idx);
+
+    for (let i = 0; i < candidateHosts.length; i += CONFIG.HOST_BATCH_SIZE) {
+      if (Date.now() >= deadline) {
+        throw new HubCloudError('UPSTREAM_TIMEOUT', 'HubCloud: overall timeout while searching mirrors', 504, { id });
+      }
+
+      const batch = candidateHosts.slice(i, i + CONFIG.HOST_BATCH_SIZE);
+      const results = await Promise.allSettled(
+        batch.map(async (host) => {
+          for (const p of candidatePaths) {
+            if (Date.now() >= deadline) return null;
+            const candidateUrl = `https://${host}${p}`;
+            try {
+              const r = await _requestWithRetry(
+                candidateUrl,
+                { referer: 'https://www.google.com/', timeout: Math.min(8000, CONFIG.REQUEST_TIMEOUT_MS) },
+                0 // fast failover across mirrors
+              );
+              if (
+                r.status === 200 &&
+                typeof r.body === 'string' &&
+                r.body.length > 500 &&
+                this.validate(r.body).valid
+              ) {
+                return { html1: r.body, url1: r.finalUrl || candidateUrl };
+              }
+            } catch (_) {}
+          }
+          return null;
+        })
+      );
+
+      for (const res of results) {
+        if (res.status === 'fulfilled' && res.value) {
+          return res.value;
+        }
+      }
+    }
+
+    return { html1: null, url1: null };
   }
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────
+
+function _loadDomains() {
+  const envList = (process.env.HUBCLOUD_DOMAINS || '')
+    .split(',')
+    .map((d) => d.trim().toLowerCase())
+    .filter(Boolean);
+  return [...envList, ...DEFAULT_DOMAINS].filter((d, i, arr) => arr.indexOf(d) === i);
+}
+
+function _logDebug(tag, pageUrl, html) {
+  console.error(`[hubcloud] ${tag} | url: ${pageUrl} | len: ${(html || '').length}`);
+  console.error('[hubcloud] snippet:', (html || '').slice(0, 1000));
+}
 
 function _cleanUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return '';
@@ -275,11 +471,12 @@ function _isCompleteSignedUrl(url) {
       && /X-Amz-Algorithm=/i.test(url);
 }
 
-function _parseMeta(html) {
+function _parseMeta($, html) {
   const meta = {};
-  const fn = html.match(/<div[^>]*card-header[^>]*>\s*([^<\n]{3,200}?)\s*<\/div>/i)
-          || html.match(/<title[^>]*>([^<]{3,200})<\/title>/i);
-  if (fn) meta.filename = fn[1].trim();
+
+  const headerText = $('.card-header').first().text().replace(/\s+/g, ' ').trim()
+                  || $('title').first().text().replace(/\s+/g, ' ').trim();
+  if (headerText) meta.filename = headerText.slice(0, 200);
 
   const sz = html.match(/File Size[\s\S]{1,80}?<i[^>]*>([\d.\s]+[KMGT]?B)<\/i>/i);
   if (sz) meta.size = sz[1].trim();
@@ -293,49 +490,60 @@ function _parseMeta(html) {
   return meta;
 }
 
-/**
- * Advanced token extractor: gamerxyt variants, hubcloud.php (any host),
- * id="download", Generate Direct Download, JS redirects & meta refresh.
- */
-function _extractTokenUrl(html, pageUrl) {
-  const resolveCandidate = (raw) => {
-    if (!raw) return null;
-    let u = _cleanUrl(raw);
-    if (!u || u.startsWith('#') || /^javascript:/i.test(u)) return null;
-    if (!/^https?:\/\//i.test(u)) {
-      if (!pageUrl) return null;
-      try { u = new URL(u, pageUrl).href; } catch (_) { return null; }
-    }
-    if (pageUrl && u === pageUrl) return null;
-    if (_isAdOrJunk(u) && !_isKnownHost(u)) return null;
-    return u;
-  };
+function _resolveCandidate(raw, pageUrl) {
+  if (!raw) return null;
+  let u = _cleanUrl(raw);
+  if (!u || u.startsWith('#') || /^javascript:/i.test(u)) return null;
+  if (!/^https?:\/\//i.test(u)) {
+    if (!pageUrl) return null;
+    try { u = new URL(u, pageUrl).href; } catch (_) { return null; }
+  }
+  if (!_isSafePublicUrl(u)) return null;
+  if (pageUrl && u === pageUrl) return null;
+  if (_isAdOrJunk(u) && !_isKnownHost(u)) return null;
+  return u;
+}
 
-  const patterns = [
-    // 1. gamerxyt (any TLD / subdomain, escaped slashes supported)
-    /href=["'](https?:\\?\/\\?\/[^"']*gamerxyt[^"']+)["']/i,
-    // 2. hubcloud.php on any domain
-    /href=["'](https?:\\?\/\\?\/[^"']*hubcloud\.php[^"']+)["']/i,
-    // 3. JS variables / redirects
+/** DOM-first (cheerio) + JS fallback token extractor */
+function _extractTokenUrl($, html, pageUrl) {
+  // 1. Direct DOM selectors via cheerio
+  const domCandidates = [
+    $('a[href*="gamerxyt"]').first().attr('href'),
+    $('a[href*="hubcloud.php"]').first().attr('href'),
+    $('a#download[href]').first().attr('href'),
+  ];
+
+  $('a[href]').each((_, el) => {
+    const text = $(el).text().replace(/\s+/g, ' ').trim();
+    if (/Generate\s+Direct/i.test(text)) {
+      domCandidates.push($(el).attr('href'));
+    }
+  });
+
+  const metaRefresh = $('meta[http-equiv="refresh" i]').attr('content');
+  if (metaRefresh) {
+    const mm = metaRefresh.match(/url=([^;\s'"]+)/i);
+    if (mm) domCandidates.push(mm[1]);
+  }
+
+  for (const raw of domCandidates) {
+    const resolved = _resolveCandidate(raw, pageUrl);
+    if (resolved) return resolved;
+  }
+
+  // 2. Fallback regexes for <script> embedded URLs
+  const jsPatterns = [
     /(?:var|let|const)\s+url\s*=\s*["'](https?:\\?\/\\?\/[^"']+)["']/i,
     /(?:window\.)?location(?:\.href)?\s*=\s*["'](https?:\\?\/\\?\/[^"']*(?:gamerxyt|hubcloud\.php)[^"']+)["']/i,
     /location\.replace\(\s*["'](https?:\\?\/\\?\/[^"']*(?:gamerxyt|hubcloud\.php)[^"']+)["']\s*\)/i,
-    // 4. id="download" button (either attribute order)
-    /<a\b[^>]*id=["']download["'][^>]*href=["']([^"']+)["']/i,
-    /<a\b[^>]*href=["']([^"']+)["'][^>]*id=["']download["']/i,
-    // 5. "Generate Direct Download" anchor
-    /<a\b[^>]*href=["']([^"']+)["'][^>]*>[\s\S]{0,200}?Generate\s+Direct/i,
-    // 6. Meta refresh redirect
-    /<meta[^>]*http-equiv=["']refresh["'][^>]*content=["'][^"']*url=([^"';\s]+)/i,
-    // 7. Raw URLs anywhere in HTML/JS
     /(https?:\\?\/\\?\/[a-z0-9.-]*gamerxyt[a-z0-9.-]*\\?\/[^\s"'<>]+)/i,
     /(https?:\\?\/\\?\/[a-z0-9.-]+\\?\/hubcloud\.php\?[^\s"'<>]+)/i,
   ];
 
-  for (const p of patterns) {
+  for (const p of jsPatterns) {
     const m = html.match(p);
     if (!m) continue;
-    const resolved = resolveCandidate(m[1]);
+    const resolved = _resolveCandidate(m[1], pageUrl);
     if (resolved) return resolved;
   }
 
@@ -343,44 +551,37 @@ function _extractTokenUrl(html, pageUrl) {
 }
 
 /** /box/ (ya ?t=TOKEN page) se generate link nikaalta hai */
-function _extractBoxToken(html, pageUrl, id) {
-  const patterns = [
-    /id=["']download["'][^>]*href=["']([^"']+\?t=[a-f0-9]+)["']/i,
-    /href=["']([^"']+\?t=[a-f0-9]+)["'][^>]*id=["']download["']/i,
-    /href=["'](https?:\/\/[^"']*\/(?:box|drive|video)\/[^"']+\?t=[a-f0-9]+)["']/i,
-    /href=["']([^"']*\/(?:box|drive|video)\/[^"'?]*\?t=[a-f0-9]+)["']/i,
-    /\?t=([a-f0-9]{8,})/i,
+function _extractBoxToken($, html, pageUrl, id) {
+  const candidates = [
+    $('a#download[href*="t="]').first().attr('href'),
+    $('a[href*="?t="]').first().attr('href'),
   ];
 
-  for (const p of patterns) {
-    const m = html.match(p);
-    if (!m) continue;
-    let u = m[1];
-    if (/^[a-f0-9]+$/i.test(u)) {
-      try {
-        const base = new URL(pageUrl);
-        const path = /\/box\//i.test(base.pathname) ? base.pathname : `/box/${id}`;
-        u = `${base.origin}${path}?t=${u}`;
-      } catch (_) {
-        continue;
-      }
-    }
-    u = _cleanUrl(u);
-    if (!/^https?:\/\//i.test(u)) {
-      try { u = new URL(u, pageUrl).href; } catch (_) { continue; }
-    }
-    if (/[?&]t=[a-f0-9]+/i.test(u)) return u;
+  for (const raw of candidates) {
+    const u = _resolveCandidate(raw, pageUrl);
+    if (u && /[?&]t=[a-f0-9]+/i.test(u)) return u;
   }
+
+  const m = html.match(/\?t=([a-f0-9]{8,})/i);
+  if (m) {
+    try {
+      const base = new URL(pageUrl);
+      const path = /\/box\//i.test(base.pathname) ? base.pathname : `/box/${id}`;
+      const u = `${base.origin}${path}?t=${m[1]}`;
+      return _isSafePublicUrl(u) ? u : null;
+    } catch (_) {}
+  }
+
   return null;
 }
 
-async function _parseServers(html, referer) {
+async function _parseServers($, html, referer) {
   const links = [];
   const seen  = new Set();
 
   const push = (label, rawUrl, server, extra = {}) => {
     const url = _cleanUrl(rawUrl);
-    if (!url || !/^https?:\/\//i.test(url) || seen.has(url)) return;
+    if (!url || !_isSafePublicUrl(url) || seen.has(url)) return;
 
     if (/r2\.cloudflarestorage\.com/i.test(url) && !_isCompleteSignedUrl(url)) {
       console.warn('[hubcloud] skip incomplete R2:', url.slice(0, 90));
@@ -397,18 +598,17 @@ async function _parseServers(html, referer) {
 
   const pending = [];
 
-  // ── A) Labelled <a> buttons ─────────────────────────────────────────
-  const aRe = /<a\s[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-  let m;
-  while ((m = aRe.exec(html)) !== null) {
-    let href = _cleanUrl(m[1]);
-    if (!href || href.startsWith('#') || /^javascript:/i.test(href)) continue;
+  // ── A) Labelled <a> buttons via cheerio ─────────────────────────────
+  $('a[href]').each((_, el) => {
+    let href = _cleanUrl($(el).attr('href') || '');
+    if (!href || href.startsWith('#') || /^javascript:/i.test(href)) return;
 
     if (!/^https?:\/\//i.test(href)) {
-      try { href = new URL(href, referer).href; } catch (_) { continue; }
+      try { href = new URL(href, referer).href; } catch (_) { return; }
     }
+    if (!_isSafePublicUrl(href)) return;
 
-    const text = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const text = $(el).text().replace(/\s+/g, ' ').trim();
 
     let label = null;
     const lm = text.match(/Download\s*\[([^\]]+)\]/i)
@@ -417,94 +617,70 @@ async function _parseServers(html, referer) {
     else if (/Download File/i.test(text)) label = 'DL Server';
     else if (/Watch Online/i.test(text)) label = 'Watch Online';
     else if (/Download From Telegram|Telegram/i.test(text)) label = 'Telegram';
-    else if (/Generate Direct/i.test(text)) continue;
+    else if (/Generate Direct/i.test(text)) return;
 
-    if (!label && !_isKnownHost(href)) continue;
+    if (!label && !_isKnownHost(href)) return;
     if (!label) label = _labelFromUrl(href);
 
     if (/t3dl\.php/i.test(href) || /\/drive\/t3/i.test(href)) {
       pending.push({ label: label || 'T3 Server', url: href, kind: 't3' });
-      continue;
+      return;
     }
     if (/\/drive\/zd\//i.test(href)) {
       pending.push({ label: label || 'TBOX Server', url: href, kind: 'tbox' });
-      continue;
+      return;
     }
 
     push(label, href, _guessServer(href));
 
-    // PixelDrain page link → also emit direct API endpoint
     const pxlId = href.match(/pixeldrain\.(?:com|dev|net)\/u\/([a-zA-Z0-9]+)/i);
     if (pxlId) {
       push('PixelDrain Direct', `https://pixeldrain.com/api/file/${pxlId[1]}?download`, 'pixeldrain');
     }
-  }
+  });
 
-  // ── B) Regex fallbacks ──────────────────────────────────────────────
-  const fallbacks = [
-    { label: 'FSLv2 Server', server: 'r2', re: /href=["'](https:\/\/[a-z0-9.-]+\.r2\.cloudflarestorage\.com\/[^"']+)["']/gi },
-    { label: 'FSL Server', server: 'r2', re: /href=["'](https:\/\/[a-z0-9.-]+\.r2\.cloudflarestorage\.com\/hub\/[^"']+)["']/gi },
-    { label: '10Gbps Server', server: '10gbps', re: /href=["'](https:\/\/gpdl\.[a-z0-9.-]+[^"']*)["']/gi },
-    { label: 'PixelDrain Server', server: 'pixeldrain', re: /href=["'](https?:\/\/(?:www\.)?pixeldrain\.(?:com|dev|net)\/u\/[^"']+)["']/gi },
-    { label: 'PixelDrain Direct', server: 'pixeldrain', re: /href=["'](https?:\/\/(?:www\.)?pixeldrain\.(?:com|dev|net)\/api\/file\/[^"']+)["']/gi },
-    { label: 'Gofile Server', server: 'gofile', re: /href=["'](https?:\/\/gofile\.io\/[^"']+)["']/gi },
-    { label: 'MGT Server', server: 'transfer', re: /href=["'](https?:\/\/transfer\.it\/[^"']+)["']/gi },
-    { label: 'Buzz Server', server: 'buzz', re: /href=["'](https:\/\/fuckingfast\.net\/[^"']+)["']/gi },
-    { label: 'Telegram', server: 'telegram', re: /href=["'](https:\/\/[a-z0-9.-]*hubcloud\.[a-z.]+\/tg\/go[^"']+)["']/gi },
-    { label: 'Watch Online', server: 'stream', re: /href=["'](https?:\/\/hbplay[^"']+)["']/gi },
-    { label: 'DL Server', server: 'workers', re: /href=["'](https:\/\/[a-z0-9.-]+\.workers\.dev\/[^"']+)["']/gi },
-  ];
-
-  for (const { label, server, re } of fallbacks) {
-    re.lastIndex = 0;
-    while ((m = re.exec(html)) !== null) {
-      push(label, m[1], server);
-      const pxlId = m[1].match(/pixeldrain\.(?:com|dev|net)\/u\/([a-zA-Z0-9]+)/i);
-      if (pxlId) {
-        push('PixelDrain Direct', `https://pixeldrain.com/api/file/${pxlId[1]}?download`, 'pixeldrain');
-      }
-    }
-  }
-
-  // PixelDrain in JS var
+  // ── B) Inline JS fallbacks ──────────────────────────────────────────
   const pxlJs = html.match(/var\s+pxl\s*=\s*["'](https?:\/\/pixeldrain[^"']+)["']/i);
   if (pxlJs) {
     push('PixelDrain Server', pxlJs[1], 'pixeldrain');
-    const id = pxlJs[1].match(/\/u\/([a-zA-Z0-9]+)/i);
-    if (id) push('PixelDrain Direct', `https://pixeldrain.com/api/file/${id[1]}?download`, 'pixeldrain');
+    const pxlId = pxlJs[1].match(/\/u\/([a-zA-Z0-9]+)/i);
+    if (pxlId) push('PixelDrain Direct', `https://pixeldrain.com/api/file/${pxlId[1]}?download`, 'pixeldrain');
   }
 
-  // Full signed R2 URLs embedded in JS
   const jsR2 = /https:\/\/[a-z0-9.-]+\.r2\.cloudflarestorage\.com\/[^\s"'<>\\]+X-Amz-Signature=[a-f0-9]+[^\s"'<>\\]*/gi;
+  let m;
   while ((m = jsR2.exec(html)) !== null) {
     const u = _cleanUrl(m[0]);
     if (_isCompleteSignedUrl(u)) push(_labelFromUrl(u), u, _guessServer(u));
   }
 
-  // ── C) Resolve T3 / TBOX endpoints ──────────────────────────────────
-  for (const p of pending) {
-    try {
-      if (p.kind === 't3') {
-        const direct = await _resolveT3(p.url, referer);
-        if (direct && _isCompleteSignedUrl(direct)) {
-          push(p.label, direct, 't3');
-        } else {
-          console.warn('[hubcloud] T3 resolve failed / incomplete');
+  // ── C) Parallel T3 / TBOX resolution ────────────────────────────────
+  if (pending.length > 0) {
+    const resolved = await Promise.allSettled(
+      pending.map(async (p) => {
+        if (p.kind === 't3') {
+          const direct = await _resolveT3(p.url, referer);
+          return { p, urls: direct && _isCompleteSignedUrl(direct) ? [direct] : [] };
         }
-      } else if (p.kind === 'tbox') {
         const tboxLinks = await _resolveTbox(p.url, referer);
-        if (tboxLinks.length) {
-          tboxLinks.forEach((u, i) =>
-            push(
-              tboxLinks.length > 1 ? `${p.label} Part ${i + 1}` : p.label,
-              u,
-              'tbox'
-            )
-          );
-        }
+        return { p, urls: tboxLinks };
+      })
+    );
+
+    for (const item of resolved) {
+      if (item.status !== 'fulfilled') {
+        console.warn('[hubcloud] pending resolve error:', item.reason?.message);
+        continue;
       }
-    } catch (e) {
-      console.warn(`[hubcloud] resolve ${p.kind} failed:`, e.message);
+      const { p, urls } = item.value;
+      if (p.kind === 't3') {
+        if (urls[0]) push(p.label, urls[0], 't3');
+        else console.warn('[hubcloud] T3 resolve failed / incomplete');
+      } else {
+        urls.forEach((u, i) =>
+          push(urls.length > 1 ? `${p.label} Part ${i + 1}` : p.label, u, 'tbox')
+        );
+      }
     }
   }
 
@@ -527,11 +703,11 @@ async function _resolveT3(url, referer) {
       try { loc = new URL(loc, url).href; } catch (_) { return null; }
     }
     loc = _cleanUrl(loc);
-    return _isCompleteSignedUrl(loc) ? loc : null;
+    return _isSafePublicUrl(loc) && _isCompleteSignedUrl(loc) ? loc : null;
   };
 
   try {
-    const head = await rawGet(url, { ...common, method: 'HEAD' });
+    const head = await _requestWithRetry(url, { ...common, method: 'HEAD' }, 0);
     const loc = pickLoc(head);
     if (loc) return loc;
   } catch (e) {
@@ -539,7 +715,7 @@ async function _resolveT3(url, referer) {
   }
 
   try {
-    const r = await rawGet(url, common);
+    const r = await _requestWithRetry(url, common, 1);
     const loc = pickLoc(r);
     if (loc) return loc;
   } catch (e) {
@@ -551,7 +727,7 @@ async function _resolveT3(url, referer) {
 
 /** TBOX: S = { link, links } in page script */
 async function _resolveTbox(url, referer) {
-  const r = await rawGet(url, {
+  const r = await _requestWithRetry(url, {
     referer: referer || 'https://gamerxyt.com/',
     headers: { Accept: 'text/html,*/*' },
     timeout: 20000,
@@ -564,23 +740,26 @@ async function _resolveTbox(url, referer) {
     try {
       const json = JSON.parse(sm[1]);
       if (Array.isArray(json.links)) {
-        for (const u of json.links) if (u) out.push(_cleanUrl(u));
+        for (const u of json.links) {
+          const clean = _cleanUrl(u);
+          if (clean && _isSafePublicUrl(clean)) out.push(clean);
+        }
       }
       if (json.link) {
-        const u = _cleanUrl(json.link);
-        if (u && !out.includes(u)) out.push(u);
+        const clean = _cleanUrl(json.link);
+        if (clean && _isSafePublicUrl(clean) && !out.includes(clean)) out.push(clean);
       }
     } catch (_) {
       for (const mm of sm[1].matchAll(/https:\\\/\\\/[^"\\]+/g)) {
-        const u = _cleanUrl(mm[0]);
-        if (u && !out.includes(u)) out.push(u);
+        const clean = _cleanUrl(mm[0]);
+        if (clean && _isSafePublicUrl(clean) && !out.includes(clean)) out.push(clean);
       }
     }
   }
 
   for (const mm of html.matchAll(/https:\/\/[a-z0-9.-]+(?:workers\.dev|cloudserver)[^\s"'<>]+/gi)) {
-    const u = _cleanUrl(mm[0]);
-    if (u && !out.includes(u)) out.push(u);
+    const clean = _cleanUrl(mm[0]);
+    if (clean && _isSafePublicUrl(clean) && !out.includes(clean)) out.push(clean);
   }
 
   return out;
@@ -641,3 +820,4 @@ function _priority(server) {
 }
 
 module.exports = new HubCloud();
+module.exports.HubCloudError = HubCloudError;
