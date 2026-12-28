@@ -9,7 +9,7 @@ const { rawGet, rawPost, sleep, CookieJar } = require('../http');
  * URL: https://linksddr.com/view/ID  or  https://linkspoint.net/ID
  *
  * Flow:
- *   1. GET page  → extract _csrf_token_XXXX hidden field
+ *   1. GET page  → extract <form action> + hidden / CSRF token fields
  *   2. POST page → form submit (unlock) → view-well links
  *   3. Chain each link through its own plugin
  */
@@ -18,7 +18,7 @@ class LinksDDR extends BaseSite {
     super();
     this.name    = 'LinksDDR';
     this.id      = 'linksddr';
-    this.version = '1.1.0';
+    this.version = '1.2.0';
     this.domains = [
       'linksddr.com', 'linksbaba.com', 'jiolink.in', 'linkspoint.net',
       'linksddr.net', 'linksddr.org',
@@ -52,7 +52,7 @@ class LinksDDR extends BaseSite {
     const origin       = `https://${host}`;
     const jar          = new CookieJar();
 
-    // ── Stage 1: GET page → extract csrf token ────────────────────────
+    // ── Stage 1: GET page → extract form & hidden/CSRF fields ─────────
     const getPage = await rawGet(url, {
       jar,
       referer : origin + '/',
@@ -70,50 +70,71 @@ class LinksDDR extends BaseSite {
     if (getPage.status === 403) throw new Error('LinksDDR: 403 blocked');
     if (getPage.status >= 400) throw new Error(`LinksDDR: GET HTTP ${getPage.status}`);
 
-    const getHtml = getPage.body || '';
+    const getHtml  = getPage.body || '';
+    const finalUrl = getPage.finalUrl || url;
 
     // Check if already unlocked (no form needed)
     if (getHtml.includes('view-well') && getHtml.includes('href=')) {
       console.log('[linksddr] already unlocked on GET');
-      return this._processLinks(id, host, getHtml, url);
+      return this._processLinks(id, host, getHtml, finalUrl);
     }
 
-    // Extract CSRF token — name pattern: _csrf_token_XXXXXXX
-    const csrfMatch = getHtml.match(
-      /name=["'](_csrf_token_[a-zA-Z0-9]+)["']\s+value=["']([^"']+)["']/i
-    ) || getHtml.match(
-      /name=["'](_csrf_token[^"']*)["'][^>]*value=["']([^"']+)["']/i
-    );
+    // Parse <form action> + all hidden / csrf / token inputs (any attr order)
+    const formData   = new URLSearchParams();
+    let postUrl      = finalUrl;
+    const formMatch  = getHtml.match(/<form\b([^>]*)>([\s\S]*?)<\/form>/i);
+    const searchHtml = formMatch ? formMatch[2] : getHtml;
 
-    if (!csrfMatch) {
+    if (formMatch) {
+      const actionMatch = formMatch[1].match(/action=["']([^"']+)["']/i);
+      if (actionMatch && actionMatch[1].trim()) {
+        try {
+          postUrl = new URL(actionMatch[1].trim(), finalUrl).href;
+        } catch (_) {}
+      }
+    }
+
+    const inputRe = /<input\b[^>]*>/gi;
+    let im;
+    while ((im = inputRe.exec(searchHtml)) !== null) {
+      const tag   = im[0];
+      const nameM = tag.match(/\bname=["']([^"']+)["']/i);
+      const valM  = tag.match(/\bvalue=["']([^"']*)["']/i);
+      const typeM = tag.match(/\btype=["']([^"']+)["']/i);
+      const type  = (typeM ? typeM[1] : '').toLowerCase();
+
+      if (!nameM) continue;
+      if (type === 'hidden' || /csrf|token/i.test(nameM[1])) {
+        formData.append(nameM[1], valM ? valM[1] : '');
+      }
+    }
+
+    if ([...formData.keys()].length === 0) {
       // Maybe page already has links (some configs skip form)
       const links = _extractViewWell(getHtml, host);
       if (links.length > 0) {
         console.log('[linksddr] no csrf but links found directly');
-        return this._processLinks(id, host, getHtml, url);
+        return this._processLinks(id, host, getHtml, finalUrl);
       }
+
+      console.error('[linksddr] GET finalUrl:', finalUrl);
       console.error('[linksddr] GET HTML snippet:', getHtml.slice(0, 2000));
       throw new Error('LinksDDR: cannot find CSRF token');
     }
 
-    const csrfName  = csrfMatch[1];
-    const csrfValue = csrfMatch[2];
-    console.log(`[linksddr] csrf name=${csrfName} value=${csrfValue.slice(0, 10)}...`);
+    console.log(`[linksddr] postUrl=${postUrl} fields=${[...formData.keys()].join(', ')}`);
 
     await sleep(1000); // human-like delay
 
     // ── Stage 2: POST → unlock ────────────────────────────────────────
-    const formData = new URLSearchParams();
-    formData.append(csrfName, csrfValue);
-
-    const postPage = await rawPost(url, formData.toString(), {
+    const postPage = await rawPost(postUrl, formData.toString(), {
       jar,
-      referer : url,
+      referer : finalUrl,
       headers : {
         'Content-Type'             : 'application/x-www-form-urlencoded',
         'Accept'                   : 'text/html,application/xhtml+xml,*/*;q=0.8',
         'Accept-Language'          : 'en-US,en;q=0.9',
-        'Origin'                   : origin,
+        'Origin'                   : new URL(postUrl).origin,
         'Upgrade-Insecure-Requests': '1',
         'Sec-Fetch-Dest'           : 'document',
         'Sec-Fetch-Mode'           : 'navigate',
@@ -133,7 +154,7 @@ class LinksDDR extends BaseSite {
       throw new Error('LinksDDR: unlock failed — no view-well in response');
     }
 
-    return this._processLinks(id, host, postHtml, url);
+    return this._processLinks(id, host, postHtml, postPage.finalUrl || postUrl);
   }
 
   async _processLinks(id, host, html, sourceUrl) {
@@ -240,8 +261,8 @@ async function _chainLink(link) {
 // ── Extract links from view-well ──────────────────────────────────────────
 
 function _extractViewWell(html, currentHost = '') {
-  const results = [];
-  const seen = new Set();
+  const results  = [];
+  const seen     = new Set();
   const selfHost = currentHost.toLowerCase().replace(/^www\./, '');
 
   const push = (rawUrl) => {
