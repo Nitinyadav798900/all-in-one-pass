@@ -4,21 +4,17 @@ const BaseSite = require('../site-base');
 const { rawGet, rawPost, sleep, CookieJar } = require('../http');
 
 /**
- * LinksDDR link protector
- * Domains: linksddr.com, linksbaba.com, jiolink.in, linkspoint.net (same codebase)
- * URL: https://linksddr.com/view/ID  or  https://linkspoint.net/ID
- *
- * Flow:
- *   1. GET page  → extract <form action> + hidden / CSRF token fields
- *   2. POST page → form submit (unlock) → view-well links
- *   3. Chain each link through its own plugin
+ * LinksDDR / Linkspoint link protector (v2.0.0)
+ * Supports:
+ *   - Classic LinksDDR: _csrf_token_XXXX hidden field → view-well
+ *   - Linkspoint flow : js_token = btoa(Date.now()) + submit1 + 1.5s delay → view-wellx / favicon-link
  */
 class LinksDDR extends BaseSite {
   constructor() {
     super();
     this.name    = 'LinksDDR';
     this.id      = 'linksddr';
-    this.version = '1.2.0';
+    this.version = '2.0.0';
     this.domains = [
       'linksddr.com', 'linksbaba.com', 'jiolink.in', 'linkspoint.net',
       'linksddr.net', 'linksddr.org',
@@ -41,9 +37,17 @@ class LinksDDR extends BaseSite {
 
   validate(html) {
     return {
-      valid : html.includes('_csrf_token') || html.includes('view-well') ||
-              html.includes('Unlock Links'),
-      reason: 'Missing LinksDDR page structure',
+      valid: typeof html === 'string' && (
+        html.includes('_csrf_token') ||
+        html.includes('js_token') ||
+        html.includes('view-well') ||
+        html.includes('view-wellx') ||
+        html.includes('view-links') ||
+        html.includes('favicon-link') ||
+        html.includes('Unlock Links') ||
+        html.includes('View Links')
+      ),
+      reason: 'Missing LinksDDR / Linkspoint page structure',
     };
   }
 
@@ -52,7 +56,7 @@ class LinksDDR extends BaseSite {
     const origin       = `https://${host}`;
     const jar          = new CookieJar();
 
-    // ── Stage 1: GET page → extract form & hidden/CSRF fields ─────────
+    // ── Stage 1: GET page ─────────────────────────────────────────────
     const getPage = await rawGet(url, {
       jar,
       referer : origin + '/',
@@ -73,58 +77,33 @@ class LinksDDR extends BaseSite {
     const getHtml  = getPage.body || '';
     const finalUrl = getPage.finalUrl || url;
 
-    // Check if already unlocked (no form needed)
-    if (getHtml.includes('view-well') && getHtml.includes('href=')) {
-      console.log('[linksddr] already unlocked on GET');
-      return this._processLinks(id, host, getHtml, finalUrl);
-    }
-
-    // Parse <form action> + all hidden / csrf / token inputs (any attr order)
-    const formData   = new URLSearchParams();
-    let postUrl      = finalUrl;
-    const formMatch  = getHtml.match(/<form\b([^>]*)>([\s\S]*?)<\/form>/i);
-    const searchHtml = formMatch ? formMatch[2] : getHtml;
-
-    if (formMatch) {
-      const actionMatch = formMatch[1].match(/action=["']([^"']+)["']/i);
-      if (actionMatch && actionMatch[1].trim()) {
-        try {
-          postUrl = new URL(actionMatch[1].trim(), finalUrl).href;
-        } catch (_) {}
-      }
-    }
-
-    const inputRe = /<input\b[^>]*>/gi;
-    let im;
-    while ((im = inputRe.exec(searchHtml)) !== null) {
-      const tag   = im[0];
-      const nameM = tag.match(/\bname=["']([^"']+)["']/i);
-      const valM  = tag.match(/\bvalue=["']([^"']*)["']/i);
-      const typeM = tag.match(/\btype=["']([^"']+)["']/i);
-      const type  = (typeM ? typeM[1] : '').toLowerCase();
-
-      if (!nameM) continue;
-      if (type === 'hidden' || /csrf|token/i.test(nameM[1])) {
-        formData.append(nameM[1], valM ? valM[1] : '');
-      }
-    }
-
-    if ([...formData.keys()].length === 0) {
-      // Maybe page already has links (some configs skip form)
-      const links = _extractViewWell(getHtml, host);
-      if (links.length > 0) {
-        console.log('[linksddr] no csrf but links found directly');
+    // Already unlocked check (view-well / view-wellx / view-links)
+    if (_isUnlockedPage(getHtml)) {
+      const early = _extractViewWell(getHtml, host);
+      if (early.length > 0) {
+        console.log('[linksddr] already unlocked on GET');
         return this._processLinks(id, host, getHtml, finalUrl);
       }
-
-      console.error('[linksddr] GET finalUrl:', finalUrl);
-      console.error('[linksddr] GET HTML snippet:', getHtml.slice(0, 2000));
-      throw new Error('LinksDDR: cannot find CSRF token');
     }
 
-    console.log(`[linksddr] postUrl=${postUrl} fields=${[...formData.keys()].join(', ')}`);
+    // ── Build form payload (supports both classic CSRF & Linkspoint js_token) ──
+    const { formData, postUrl, waitMs } = _buildUnlockForm(getHtml, finalUrl);
 
-    await sleep(1000); // human-like delay
+    if ([...formData.keys()].length === 0) {
+      const directLinks = _extractViewWell(getHtml, host);
+      if (directLinks.length > 0) {
+        console.log('[linksddr] no form fields, but links found directly');
+        return this._processLinks(id, host, getHtml, finalUrl);
+      }
+      console.error('[linksddr] GET finalUrl:', finalUrl);
+      console.error('[linksddr] GET HTML snippet:', getHtml.slice(0, 2000));
+      throw new Error('LinksDDR: cannot find unlock form or token');
+    }
+
+    console.log(`[linksddr] postUrl=${postUrl} wait=${waitMs}ms fields=${[...formData.keys()].join(', ')}`);
+
+    // Wait matching the page's timer (e.g. 1500ms+ after js_token timestamp)
+    await sleep(waitMs);
 
     // ── Stage 2: POST → unlock ────────────────────────────────────────
     const postPage = await rawPost(postUrl, formData.toString(), {
@@ -149,9 +128,12 @@ class LinksDDR extends BaseSite {
 
     const postHtml = postPage.body || '';
 
-    if (!postHtml.includes('view-well') && !postHtml.includes('alert-success')) {
-      console.error('[linksddr] POST response snippet:', postHtml.slice(0, 2000));
-      throw new Error('LinksDDR: unlock failed — no view-well in response');
+    if (!_isUnlockedPage(postHtml)) {
+      const fallbackLinks = _extractViewWell(postHtml, host);
+      if (fallbackLinks.length === 0) {
+        console.error('[linksddr] POST response snippet:', postHtml.slice(0, 2000));
+        throw new Error('LinksDDR: unlock failed — no view-well in response');
+      }
     }
 
     return this._processLinks(id, host, postHtml, postPage.finalUrl || postUrl);
@@ -206,13 +188,100 @@ class LinksDDR extends BaseSite {
   }
 }
 
+// ── Form Builder ──────────────────────────────────────────────────────────
+
+function _isUnlockedPage(html) {
+  return (
+    html.includes('view-wellx') ||
+    html.includes('view-well') ||
+    html.includes('view-links') ||
+    html.includes('alert-success') ||
+    html.includes('favicon-link')
+  );
+}
+
+function _buildUnlockForm(html, pageUrl) {
+  const formData = new URLSearchParams();
+  let postUrl    = pageUrl;
+  let waitMs     = 1000;
+
+  // Use last non-empty action if nested <form> tags exist
+  const actionRe = /<form\b[^>]*\baction=["']([^"']*)["'][^>]*>/gi;
+  let am;
+  while ((am = actionRe.exec(html)) !== null) {
+    const act = am[1].trim();
+    if (act) {
+      try { postUrl = new URL(act, pageUrl).href; } catch (_) {}
+    }
+  }
+
+  // Scan all <input> tags (handles nested forms & any attribute order)
+  const inputRe = /<input\b[^>]*>/gi;
+  let im;
+  while ((im = inputRe.exec(html)) !== null) {
+    const tag   = im[0];
+    const nameM = tag.match(/\bname=["']([^"']+)["']/i);
+    const valM  = tag.match(/\bvalue=["']([^"']*)["']/i);
+    const typeM = tag.match(/\btype=["']([^"']+)["']/i);
+    if (!nameM) continue;
+
+    const name = nameM[1];
+    const val  = valM ? valM[1] : '';
+    const type = (typeM ? typeM[1] : '').toLowerCase();
+
+    // Linkspoint JS token: btoa(Date.now().toString())
+    if (name === 'js_token' || /jsToken/i.test(tag)) {
+      const jsToken = val || Buffer.from(String(Date.now())).toString('base64');
+      formData.set(name, jsToken);
+      waitMs = Math.max(waitMs, 1800); // > 1500ms setTimeout on page
+      continue;
+    }
+
+    // Honeypot field must stay empty
+    if (name === 'email_check') {
+      formData.set(name, '');
+      continue;
+    }
+
+    // Standard hidden / CSRF inputs
+    if (type === 'hidden' || /csrf|token/i.test(name)) {
+      formData.set(name, val);
+    }
+  }
+
+  // Include submit button name/value (e.g. <button type="submit" name="submit1">)
+  const btnRe = /<button\b[^>]*>/gi;
+  let bm;
+  while ((bm = btnRe.exec(html)) !== null) {
+    const tag   = bm[0];
+    const typeM = tag.match(/\btype=["']([^"']+)["']/i);
+    const nameM = tag.match(/\bname=["']([^"']+)["']/i);
+    const valM  = tag.match(/\bvalue=["']([^"']*)["']/i);
+    if (nameM && (!typeM || typeM[1].toLowerCase() === 'submit')) {
+      formData.set(nameM[1], valM ? valM[1] : '');
+      break;
+    }
+  }
+
+  // Match page setTimeout delay if present (capped safely at 5s)
+  const delayM = html.match(/setTimeout\([\s\S]{0,400}?viewBtn[\s\S]{0,400}?,\s*(\d{3,5})\s*\)/i);
+  if (delayM) {
+    const ms = Number(delayM[1]);
+    if (Number.isFinite(ms) && ms > 0) {
+      waitMs = Math.min(Math.max(waitMs, ms + 300), 5000);
+    }
+  }
+
+  return { formData, postUrl, waitMs };
+}
+
 // ── Chain dispatcher ──────────────────────────────────────────────────────
 
 async function _chainLink(link) {
   const CHAINABLE = new Set([
     'hubcloud', 'hubdrive', 'multicloud', 'drivehub',
     'gdflix', 'gofile', 'pixeldrain', 'streamtape', 'voe',
-    'fastdl', 'sendnow',
+    'fastdl', 'sendnow', 'drivebull',
   ]);
 
   if (!CHAINABLE.has(link.type)) {
@@ -258,19 +327,18 @@ async function _chainLink(link) {
   }];
 }
 
-// ── Extract links from view-well ──────────────────────────────────────────
+// ── Extract links from view-well / view-wellx / favicon-link ──────────────
 
 function _extractViewWell(html, currentHost = '') {
   const results  = [];
   const seen     = new Set();
   const selfHost = currentHost.toLowerCase().replace(/^www\./, '');
 
-  const push = (rawUrl) => {
+  const push = (rawUrl, customLabel = '') => {
     let url;
     try { url = new URL(rawUrl.trim()).href; } catch { return; }
     if (!url.startsWith('http') || seen.has(url)) return;
 
-    // skip self / nav / CDN links
     const uHost = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
     if (
       (selfHost && uHost === selfHost) ||
@@ -280,32 +348,59 @@ function _extractViewWell(html, currentHost = '') {
       uHost.includes('linkspoint.') ||
       url.includes('google.com/recaptcha') ||
       url.includes('googleapis.com') ||
+      url.includes('googletagmanager.com') ||
+      url.includes('cloudflareinsights') ||
+      url.includes('cdnjs.cloudflare.com') ||
       url.includes('stackpath.bootstrap') ||
-      url.includes('cloudflareinsights')
+      url.includes('adsboosters.xyz') ||
+      url.includes('gimpedbrl.com')
     ) return;
 
     seen.add(url);
-    const type = _guessType(url);
-    results.push({ label: _labelFor(url), url, type });
+    const type  = _guessType(url);
+    const label = customLabel && !/^https?:\/\//i.test(customLabel)
+      ? customLabel
+      : _labelFor(url);
+    results.push({ label, url, type });
   };
 
   let m;
 
-  // Primary: view-well div
-  const wellMatch = html.match(/class=["'][^"']*view-well[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
-  if (wellMatch) {
-    const hrefRe = /href=["'](https?:\/\/[^"']{10,})["']/gi;
-    while ((m = hrefRe.exec(wellMatch[1])) !== null) push(m[1]);
+  // 1. Primary (Linkspoint): <a class="favicon-link ..." href="...">Label</a>
+  const favRe = /<a\b[^>]*class=["'][^"']*favicon-link[^"']*["'][^>]*href=["'](https?:\/\/[^"']{10,})["'][^>]*>([\s\S]*?)<\/a>/gi;
+  while ((m = favRe.exec(html)) !== null) {
+    const label = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    push(m[1], label);
   }
 
-  // Fallback: alert-success section
-  const alertMatch = html.match(/alert-success[\s\S]{0,5000}?view-links([\s\S]*?)view-options/i);
-  if (alertMatch) {
-    const hrefRe2 = /href=["'](https?:\/\/[^"']{10,})["']/gi;
-    while ((m = hrefRe2.exec(alertMatch[1])) !== null) push(m[1]);
+  // Reverse attr order fallback (href before class)
+  if (results.length === 0) {
+    const favRe2 = /<a\b[^>]*href=["'](https?:\/\/[^"']{10,})["'][^>]*class=["'][^"']*favicon-link[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi;
+    while ((m = favRe2.exec(html)) !== null) {
+      const label = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      push(m[1], label);
+    }
   }
 
-  // Last resort: all external hrefs in body
+  // 2. Fallback: view-wellx / view-well div
+  if (results.length === 0) {
+    const wellMatch = html.match(/class=["'][^"']*view-wellx?[^"']*["'][^>]*>([\s\S]*?)<\/div>/i);
+    if (wellMatch) {
+      const hrefRe = /href=["'](https?:\/\/[^"']{10,})["']/gi;
+      while ((m = hrefRe.exec(wellMatch[1])) !== null) push(m[1]);
+    }
+  }
+
+  // 3. Fallback: alert-success / view-links section
+  if (results.length === 0) {
+    const alertMatch = html.match(/view-links[\s\S]{0,8000}?(?=view-options|<\/section>|<footer)/i);
+    if (alertMatch) {
+      const hrefRe2 = /href=["'](https?:\/\/[^"']{10,})["']/gi;
+      while ((m = hrefRe2.exec(alertMatch[0])) !== null) push(m[1]);
+    }
+  }
+
+  // 4. Last resort: all external hrefs in body
   if (results.length === 0) {
     const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
     if (bodyMatch) {
@@ -353,10 +448,11 @@ function _guessType(url) {
   const u = url.toLowerCase();
   if (u.includes('hubcloud'))                           return 'hubcloud';
   if (u.includes('hubdrive'))                           return 'hubdrive';
+  if (u.includes('drivebull'))                          return 'drivebull';
   if (u.includes('multicloudlinks') ||
       u.includes('multicloud'))                         return 'multicloud';
   if (u.includes('drivehub'))                           return 'drivehub';
-  if (u.includes('gdflix'))                             return 'gdflix';
+  if (u.includes('gdflix') || u.includes('gdlink'))    return 'gdflix';
   if (u.includes('gofile'))                             return 'gofile';
   if (u.includes('pixeldrain'))                         return 'pixeldrain';
   if (u.includes('streamtape'))                         return 'streamtape';
@@ -381,7 +477,7 @@ function _priority(server) {
   const p = {
     r2: 0, cdn: 0,
     hubcloud: 1, multicloud: 1,
-    drivehub: 2, hubdrive: 2,
+    drivehub: 2, hubdrive: 2, drivebull: 2,
     gdflix: 3, gofile: 4,
     pixeldrain: 5, gdrive: 6,
     mega: 7, mediafire: 8,
