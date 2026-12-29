@@ -30,7 +30,6 @@ const SITE_FILES = [
   'vegacity.js',
   'vcloud.js',
   'xcloud.js',
-  'hub-family.js',
 ];
 
 class SiteRegistry {
