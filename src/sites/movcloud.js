@@ -13,7 +13,7 @@ class MovCloud extends BaseSite {
       'cm7.online',
       'movcloud.online',
       'movcloud.in',
-      'movcloud.org',
+      'movcloud.org', 'movcloud.click',
     ];
   }
 
