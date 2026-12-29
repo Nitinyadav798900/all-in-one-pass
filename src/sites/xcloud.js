@@ -12,6 +12,11 @@ const MIRROR_HOSTS = [
   'xcloud.sbs',
   'xcloud.asia',
   'zcloud.lat',
+  'xcloud.ink',
+  'xcloud.vip',
+  'xcloud.my',
+  'xcloud.lol',
+  'xcloud.club',
 ];
 
 class XCloud extends BaseSite {
@@ -19,7 +24,7 @@ class XCloud extends BaseSite {
     super();
     this.name    = 'XCloud';
     this.id      = 'xcloud';
-    this.version = '1.2.0';
+    this.version = '1.3.0';
     this.domains = [
       'xcloud1.space', 'xcloud1.sbs', 'xcloud1.asia', 'zcloud.lat',
       'xcloud.space', 'xcloud.sbs', 'xcloud.asia',
@@ -85,7 +90,6 @@ class XCloud extends BaseSite {
         tokenUrl = await _probeTokenOnMirrors(id, jar, url1);
       }
 
-      // bare token fallback
       if (!tokenUrl) {
         const tm = html1.match(/[?&]token=([A-Za-z0-9_-]{30,})/i);
         if (tm) tokenUrl = `https://xcloud1.sbs/${id}?token=${tm[1]}`;
@@ -143,7 +147,8 @@ class XCloud extends BaseSite {
 
     for (const p of pending) {
       try {
-        const direct = await _resolveRedirect(p.url, finalPage, jar);
+        // Follow full chain: /redirect/... → odinfile.site → signed R2
+        const direct = await _resolveFullChain(p.url, finalPage, jar);
         if (!direct || seen.has(direct)) continue;
         seen.add(direct);
 
@@ -154,6 +159,7 @@ class XCloud extends BaseSite {
           bypassed: true,
         });
 
+        // GoFile chain if present
         if (/gofile\.io\/d\//i.test(direct)) {
           try {
             const registry = require('../registry');
@@ -203,6 +209,94 @@ class XCloud extends BaseSite {
       host: liveHost,
     });
   }
+}
+
+// ── Full chain resolver: /redirect → odinfile → R2 signed ─────────────
+
+async function _resolveFullChain(startUrl, referer, jar) {
+  let current = startUrl;
+  const maxHops = 8;
+  const seen = new Set();
+
+  for (let hop = 0; hop < maxHops; hop++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+
+    // Already a signed R2 / Amz URL → done
+    if (_isFinalDownload(current)) {
+      return _cleanUrl(current);
+    }
+
+    const r = await rawGet(current, {
+      jar,
+      referer: referer || 'https://xcloud1.sbs/',
+      headers: {
+        ..._browserHeaders(referer),
+        Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
+      },
+      timeout: 18000,
+      followRedirects: false,
+    });
+
+    // Location header first
+    let loc = r.location || r.headers?.location || r.headers?.Location || null;
+
+    // Body fallbacks
+    if (!loc) {
+      const body = r.body || '';
+      const mm =
+        body.match(/location\.href\s*=\s*["']([^"']+)["']/i) ||
+        body.match(/content=["']\d+;\s*url=([^"']+)["']/i) ||
+        body.match(/window\.location\s*=\s*["']([^"']+)["']/i) ||
+        body.match(/href=["'](https?:\/\/[^"']+\.r2\.cloudflarestorage\.com[^"']+)["']/i) ||
+        body.match(/href=["'](https?:\/\/[^"']+X-Amz-Signature=[^"']+)["']/i) ||
+        body.match(/["'](https?:\/\/[a-f0-9]+\.r2\.cloudflarestorage\.com\/[^"']+)["']/i);
+      if (mm) loc = mm[1];
+    }
+
+    if (!loc) {
+      // Last chance: scan body for any signed R2 / Amz URL
+      const body = r.body || '';
+      const r2m = body.match(/(https?:\/\/[a-f0-9]+\.r2\.cloudflarestorage\.com\/[^\s"'<>]+)/i);
+      if (r2m) return _cleanUrl(r2m[1]);
+      const amzm = body.match(/(https?:\/\/[^\s"'<>]+X-Amz-Signature=[^\s"'<>]+)/i);
+      if (amzm) return _cleanUrl(amzm[1]);
+      throw new Error(`no Location (HTTP ${r.status}) at hop ${hop}`);
+    }
+
+    if (!/^https?:\/\//i.test(loc)) {
+      try {
+        loc = new URL(loc, current).href;
+      } catch (_) {}
+    }
+
+    loc = _cleanUrl(loc);
+
+    // If we just landed on odinfile / intermediate, continue
+    if (_isFinalDownload(loc)) {
+      return loc;
+    }
+
+    // Update referer for next hop
+    referer = current;
+    current = loc;
+  }
+
+  // Final check
+  if (_isFinalDownload(current)) return _cleanUrl(current);
+  throw new Error('chain exhausted without final R2/Amz URL');
+}
+
+function _isFinalDownload(url) {
+  if (!url) return false;
+  const u = String(url).toLowerCase();
+  return (
+    u.includes('r2.cloudflarestorage.com') ||
+    u.includes('x-amz-signature=') ||
+    u.includes('x-amz-algorithm=') ||
+    u.includes('x-amz-credential=') ||
+    (u.includes('cloudflarestorage.com') && u.includes('signature='))
+  );
 }
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────
@@ -379,32 +473,8 @@ async function _tryTokenMirrors(id, tokenUrl, jar, referer) {
 }
 
 async function _resolveRedirect(url, referer, jar) {
-  const r = await rawGet(url, {
-    jar,
-    referer: referer || 'https://xcloud1.sbs/',
-    headers: {
-      ..._browserHeaders(referer),
-      Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
-    },
-    timeout: 15000,
-    followRedirects: false,
-  });
-
-  let loc = r.location || r.headers?.location || r.headers?.Location || null;
-  if (!loc) {
-    const body = r.body || '';
-    const mm =
-      body.match(/location\.href\s*=\s*["']([^"']+)["']/i) ||
-      body.match(/content=["']\d+;\s*url=([^"']+)["']/i);
-    if (mm) loc = mm[1];
-  }
-  if (!loc) throw new Error(`no Location (HTTP ${r.status})`);
-  if (!/^https?:\/\//i.test(loc)) {
-    try {
-      loc = new URL(loc, url).href;
-    } catch (_) {}
-  }
-  return _cleanUrl(loc);
+  // Kept for compatibility — prefer _resolveFullChain
+  return _resolveFullChain(url, referer, jar);
 }
 
 // ── parse helpers ─────────────────────────────────────────────────────────
@@ -430,19 +500,16 @@ function _parseMeta(html, fallbackId) {
 function _extractTokenUrl(html, pageUrl, id) {
   if (!html) return null;
 
-  // 1) absolute href
   let m = html.match(
     /href\s*=\s*["'](https?:\/\/[^"'\s>]+\?token=[A-Za-z0-9_-]+)["']/i
   );
   if (m) return m[1].trim();
 
-  // 2) href may span / have long token
   m = html.match(
     /href\s*=\s*["'](https?:\/\/[^"']+\?token=[A-Za-z0-9_-]+)["']/i
   );
   if (m) return m[1].trim();
 
-  // 3) relative
   m = html.match(/href\s*=\s*["']([^"']*\?token=[A-Za-z0-9_-]+)["']/i);
   if (m) {
     try {
@@ -450,7 +517,6 @@ function _extractTokenUrl(html, pageUrl, id) {
     } catch (_) {}
   }
 
-  // 4) bare token → build URL (prefer .sbs)
   m = html.match(/[?&]token=([A-Za-z0-9_-]{30,})/i);
   if (m) {
     const token = m[1];
@@ -463,7 +529,6 @@ function _extractTokenUrl(html, pageUrl, id) {
     }
   }
 
-  // 5) near "Generate Direct"
   m =
     html.match(
       /Generate Direct[\s\S]{0,500}?href\s*=\s*["']([^"']+)["']/i
@@ -508,6 +573,8 @@ function _parseRedirectButtons(html, pageUrl) {
     else if (/GoFile/i.test(text)) label = 'GoFile';
     else if (/Odin/i.test(text)) label = 'Odin';
     else if (/10\s*GB|ZIP/i.test(text)) label = '10GBPS - ZIP';
+    else if (/15\s*GB/i.test(text)) label = '15GBPS';
+    else if (/Cloud/i.test(text)) label = 'Cloud';
 
     out.push({ label, url: href });
   }
@@ -523,16 +590,16 @@ function _guessServer(url, label = '') {
   if (u.includes('saveforest') || l.includes('10gb') || l.includes('zip'))
     return '10gbps';
   if (u.includes('pixeldrain')) return 'pixeldrain';
-  if (u.includes('r2.cloudflare')) return 'r2';
+  if (u.includes('r2.cloudflare') || u.includes('x-amz-signature')) return 'r2';
   return 'direct';
 }
 
 function _priority(server) {
   return (
     {
-      gofile: 0,
-      odin: 1,
-      r2: 2,
+      r2: 0,
+      gofile: 1,
+      odin: 2,
       '10gbps': 3,
       pixeldrain: 5,
       telegram: 8,
