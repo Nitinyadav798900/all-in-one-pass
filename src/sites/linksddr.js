@@ -16,7 +16,7 @@ class LinksDDR extends BaseSite {
     this.id      = 'linksddr';
     this.version = '2.0.0';
     this.domains = [
-      'linksddr.com', 'linksbaba.com', 'jiolink.in', 'linkspoint.net', 'bollydrive.hair',
+      'linksddr.com', 'linksbaba.com', 'jiolink.in', 'linkspoint.net',
       'linksddr.net', 'linksddr.org', 'linksmod.top', 'linkmake.in',
     ];
   }
