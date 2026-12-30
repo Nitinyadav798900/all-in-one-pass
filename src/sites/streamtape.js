@@ -18,6 +18,7 @@ class Streamtape extends BaseSite {
       'streamtape.cc',
       'streamtape.ca',
       'streamtape.space',
+      'tpead.net',
     ];
   }
 
