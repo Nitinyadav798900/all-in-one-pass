@@ -31,6 +31,7 @@ const SITE_FILES = [
   'vcloud.js',
   'xcloud.js',
   'bollydrive.js',
+  'drivenext.js',
 ];
 
 class SiteRegistry {
